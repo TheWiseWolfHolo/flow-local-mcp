@@ -14,7 +14,7 @@ CREATE INDEX IF NOT EXISTS recent_flow_attempts ON jobs(attempt);
 CREATE TABLE IF NOT EXISTS browser_lock (id INTEGER PRIMARY KEY CHECK(id=1), owner TEXT NOT NULL, pid INTEGER NOT NULL);
 `;
 
-export function openStore(dir) {
+export function openStore(dir,{clock=Date.now}={}) {
   const db = new DatabaseSync(join(dir,'jobs.sqlite'));
   db.exec('PRAGMA busy_timeout=4000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; '+schema);
   // Migrate legacy ledgers without dropping plans or uncertain attempts. Serialise check+ALTER.
@@ -25,7 +25,7 @@ export function openStore(dir) {
     if(!columns.has('receipt_at')) db.exec('ALTER TABLE jobs ADD COLUMN receipt_at INTEGER');
     db.exec('COMMIT');
   } catch(e) {try{db.exec('ROLLBACK');}finally{db.close();}throw e;}
-  const now=()=>Date.now();
+  const now=()=>clock();
   const get=id=>db.prepare('SELECT * FROM jobs WHERE id=?').get(id);
   const update=(sql,...args)=>db.prepare(sql).run(...args);
   const one=(sql,...args)=>db.prepare(sql).get(...args);

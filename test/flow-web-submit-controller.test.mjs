@@ -17,7 +17,11 @@ const configBase={targetUrl:'https://flow.google.com/project/11112222-3333-4444-
   stateDir:'state',inputDir:'input',outputDir:'output',bindings:{},flowWebInspection:true,
   liveUiEnabled:true,flowWebSubmit:true,allowedKinds:['image'],policy:{mode:'trusted-client',rolling24hJobs:5}};
 
-async function setup(t,{overrides={},behavior={}}={}){
+function virtualClock(){
+  let time=Date.now();
+  return {read:()=>time,advance:ms=>{time+=ms;}};
+}
+async function setup(t,{overrides={},behavior={},clock}={}){
   const root=await mkdtemp(join(tmpdir(),'flow-zero-control-'));
   const file=join(root,'config.json'); await writeFile(file,JSON.stringify(configBase));
   const disk=loadConfig(file); const cfg={...disk,...overrides};
@@ -29,8 +33,8 @@ async function setup(t,{overrides={},behavior={}}={}){
     async downloadWebOriginal(mediaId,promptDigest,dir){events.push(['download',mediaId,promptDigest]);const path=join(dir,'sample.jpg');await writeFile(path,'fixture');return {path,bytes:7};},
     async close(){events.push(['close']);},
   };
-  const c=createController(cfg,()=>b,{receiptWaitMs:22,receiptPollMs:4,browserGraceMs:400});
-  t.after(async()=>{await c.close();await rm(root,{recursive:true,force:true,maxRetries:3});});
+  const c=createController(cfg,()=>b,{receiptWaitMs:22,receiptPollMs:4,browserGraceMs:400,...(clock?{clock:clock.read}:{})});
+  t.after(async()=>{clock?.advance(2000);await c.close();await rm(root,{recursive:true,force:true,maxRetries:3});});
   return {c,cfg,events,root,behavior};
 }
 
@@ -47,7 +51,7 @@ test('Zero route gate needs two explicit opt-ins, a UUID project, and a zero cap
 
 test('A durable attempt precedes the click, UI pending has no card ID, release holds until verified completion',async t=>{
  const behavior={observe:()=>({state:'pending',accepted:true})};
- const {c,cfg,events}=await setup(t,{behavior});
+ const {c,cfg,events}=await setup(t,{behavior,clock:virtualClock()});
  await assert.rejects(c.plan({requestId:'bad-video-job',spec:{...spec,kind:'video'}}),{code:'NOT_SUPPORTED'});
  await assert.rejects(c.plan({requestId:'bad-resolution',spec:{...spec,resolution:'2K'}}),{code:'NOT_SUPPORTED'});
  await assert.rejects(c.plan({requestId:'bad-cap-job',spec:{...spec,maxCredits:1}}),{code:'NOT_SUPPORTED'});
@@ -82,7 +86,9 @@ test('A durable attempt precedes the click, UI pending has no card ID, release h
 });
 
 test('A missing receipt is unknown, blocks a second project click, and leaves grace even if idle',async t=>{
- const {c,events,behavior}=await setup(t,{overrides:{browserIdleSeconds:.01}});
+ const clock=virtualClock();
+ const {c,events,behavior}=await setup(t,{clock,overrides:{browserIdleSeconds:.01},
+   behavior:{observe:()=>{clock.advance(30);return {state:'waiting'};}}});
  const first=await c.plan({requestId:'lost-receipt-fixture',spec});
  const second=await c.plan({requestId:'next-fixture-job',spec:{...spec,prompt:'different, synthetic'}});
  const sent=await c.submit({jobId:first.jobId});
@@ -92,6 +98,7 @@ test('A missing receipt is unknown, blocks a second project click, and leaves gr
  assert.equal((await c.submit({jobId:first.jobId})).reused,true);
  await assert.rejects(c.submit({jobId:second.jobId}),{code:'BUSY'});
  await sleep(20);assert.equal(events.filter(e=>e[0]==='close').length,0);
+ await assert.rejects(c.releaseBrowser(),{code:'BUSY'});
  behavior.observe=()=>({state:'pending',accepted:true});
  assert.equal((await c.status(first.jobId,{refresh:true})).state,'pending');
  behavior.observe=()=>({state:'ambiguous'});

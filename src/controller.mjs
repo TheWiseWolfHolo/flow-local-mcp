@@ -26,11 +26,12 @@ function publicJob(r) {
   return {...result,...describeFlowNextAction(result)};
 }
 
-export function createController(config, createAdapter, {receiptWaitMs=25000,receiptPollMs=650,browserGraceMs=60000}={}) {
+export function createController(config, createAdapter, {receiptWaitMs=25000,receiptPollMs=650,browserGraceMs=60000,clock=Date.now}={}) {
   if (typeof createAdapter!=='function') throw new TypeError('Adapter required');
   if (![receiptWaitMs,receiptPollMs,browserGraceMs].every(v=>Number.isSafeInteger(v)&&v>0) || browserGraceMs<receiptWaitMs)
     throw new TypeError('Invalid monitor timings');
-  const store=openStore(config.stateDir), owner=randomUUID();
+  if(typeof clock!=='function') throw new TypeError('Invalid clock');
+  const store=openStore(config.stateDir,{clock}), owner=randomUUID();
   // project is keyed by canonical project ID so an old origin alias cannot reset limits.
   const project=sha(new URL(config.targetUrl).pathname.replace(/\/$/,'').split('/').at(-1));
   const route=config.flowWebSubmit===true?flowWebRoute:'generic';
