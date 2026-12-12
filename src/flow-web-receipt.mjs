@@ -22,6 +22,8 @@ export function bindFlowWebBaseline({ targetUrl, baseline, snapshot = false, pro
   };
   const screen = () => ({ top: 0, left: 0, bottom: innerHeight, right: innerWidth });
   const uncertain = { state: 'ambiguous' }, loading = { state: 'waiting' };
+  const problem = reason => ({ state: 'ambiguous', reason });
+  const bounds = problem('GALLERY_BOUNDS');
   const media = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
   const projectPattern = /^https:\/\/flow\.google\.com\/project\/([\da-f-]+)\/?$/;
   const projectId = typeof targetUrl === 'string' && targetUrl.match(projectPattern)?.[1];
@@ -45,18 +47,22 @@ export function bindFlowWebBaseline({ targetUrl, baseline, snapshot = false, pro
   // On Flow the CDK spacer measures the *media rows*, but the absolute content
   // wrapper also reserves room below them for the floating composer. Only allow
   // excess scroll height if this exact empty footer accounts for all of it.
+  // null: unrecognized structure (never retryable); false: dimensions disagree
+  // on a recognizable layout (possibly transient, never proof).
   function footerOnlyOverflow(viewport, cards, box) {
     const [wrapper, spacer] = viewport.children;
     if (!cards.length || viewport.children.length !== 2 ||
         !wrapper.matches('div.cdk-virtual-scroll-content-wrapper') ||
         !spacer.matches('div.cdk-virtual-scroll-spacer') || spacer.childElementCount ||
         getComputedStyle(wrapper).position !== 'absolute' || getComputedStyle(spacer).position !== 'static')
-      return false;
+      return null;
     const [rows, footer] = wrapper.children;
     if (wrapper.children.length !== 2 || !rows.matches('div.virtual-scroll-container') ||
         !footer.matches('div.tile-view-footer') || !cards.every(el => rows.contains(el)) ||
         footer.querySelector(card + ',[data-media-id],img,video,audio,canvas,button,a,[role=button],[role=group]') ||
-        !fits(rows, box)) return false;
+        !fits(rows, box)) return null;
+    const rendered = all('.tile-row.virtual-item-container', rows);
+    if (!rendered.length || !cards.every(el => rendered.some(row => row.contains(el)))) return null;
     const near = (a, b) => Math.abs(a - b) <= 1;
     const w = wrapper.getBoundingClientRect(), s = spacer.getBoundingClientRect();
     const r = rows.getBoundingClientRect(), f = footer.getBoundingClientRect();
@@ -65,13 +71,12 @@ export function bindFlowWebBaseline({ targetUrl, baseline, snapshot = false, pro
         !near(w.height, viewport.scrollHeight) || !near(s.height + f.height, viewport.scrollHeight))
       return false;
     let bottom = r.top;
-    const rendered = all('.tile-row.virtual-item-container', rows);
     for (const row of rendered) {
       const rect = row.getBoundingClientRect();
       if (!near(rect.top, bottom) || !fits(row, r) || !row.querySelector(card)) return false;
       bottom = rect.bottom;
     }
-    return near(bottom, r.bottom) && cards.every(el => rendered.some(row => row.contains(el)));
+    return near(bottom, r.bottom);
   }
 
   function read() {
@@ -92,8 +97,9 @@ export function bindFlowWebBaseline({ targetUrl, baseline, snapshot = false, pro
     // Account for orphaned, unsupported and partially recycled Flow tiles too.
     for (const el of all('*', root)) {
       if (/^flow-.*-tile$/.test(el.localName) &&
-          (!el.matches('flow-pending-tile,flow-image-tile') || !el.closest(card))) return uncertain;
+          (!el.matches('flow-pending-tile,flow-image-tile') || !el.closest(card))) return problem('UNSUPPORTED_TILE');
     }
+    let settling = false;
     if (viewport) {
       const box = viewport.getBoundingClientRect();
       const spacers = all('.cdk-virtual-scroll-spacer', viewport);
@@ -104,7 +110,6 @@ export function bindFlowWebBaseline({ targetUrl, baseline, snapshot = false, pro
       if (!fits(viewport, screen()) || !viewport.clientHeight || !viewport.clientWidth ||
           viewport.scrollTop || viewport.scrollLeft ||
           viewport.scrollWidth > viewport.clientWidth + 1 ||
-          (viewport.scrollHeight > viewport.clientHeight + 1 && !footerOnlyOverflow(viewport, cards, box)) ||
           spacers.length > 1 || wrappers.length > 1 ||
           (viewport.hasAttribute('aria-rowcount') && Number(viewport.getAttribute('aria-rowcount')) !== rows.length) ||
           spacers.some(s => s.offsetHeight > viewport.clientHeight + 1 || s.offsetWidth > viewport.clientWidth + 1 ||
@@ -116,8 +121,15 @@ export function bindFlowWebBaseline({ targetUrl, baseline, snapshot = false, pro
           }) ||
           all('[role=group]', viewport).some(el => !el.matches(card) && !el.closest(card)) ||
           rows.some(row => !row.querySelector(card)) ||
-          all('[data-media-id],img,video,canvas', viewport).some(el => !el.closest(card)) ||
-          cards.some(el => !fits(el, box))) return uncertain;
+          all('[data-media-id],img,video,canvas', viewport).some(el => !el.closest(card))) return bounds;
+      // Keep dispatch strict. Only the observer may continue examining a
+      // single animating pending tile, to distinguish a wait from a conflict.
+      const measured = viewport.scrollHeight <= viewport.clientHeight + 1 ||
+        footerOnlyOverflow(viewport, cards, box);
+      const clipped = cards.filter(el => !fits(el, box));
+      if (measured === null || clipped.some(el => !el.querySelector('flow-pending-tile'))) return bounds;
+      settling = !measured || !!clipped.length;
+      if (settling && (!snapshot || !promptDigest || all('flow-pending-tile', viewport).length !== 1)) return bounds;
     }
     const markers = emptyMarker(root);
     if (!cards.length) {
@@ -137,25 +149,28 @@ export function bindFlowWebBaseline({ targetUrl, baseline, snapshot = false, pro
           (tile.hasAttribute('aria-posinset') && Number(tile.getAttribute('aria-posinset')) !== index + 1))
         return uncertain;
       const images = all('flow-image-tile', tile), progress = all('flow-pending-tile', tile);
-      if (images.length + progress.length !== 1 || tile.querySelector('video,canvas')) return uncertain;
+      if (images.length + progress.length !== 1 || tile.querySelector('video,canvas')) return problem('UNSUPPORTED_TILE');
       if (progress.length) {
         const node = progress[0];
-        if (pending || !visible(node) || tile.querySelector('[data-media-id]')) return uncertain;
+        if (pending) return problem('COMPETING_TILES');
+        if (!visible(node) || tile.querySelector('[data-media-id]')) return problem('UNSUPPORTED_TILE');
         const labels = [tile, node].filter(el => !el.hasAttribute('aria-labelledby'))
           .map(el => el.getAttribute('aria-label'));
         // innerText can include aria-hidden or transparent descendants.
-        const texts = [node, ...all('.prompt-text', node)].filter(el =>
+        const explicit = all('.prompt-text', node);
+        const texts = (explicit.length ? explicit : [node]).filter(el =>
           visible(el) && !el.closest(controls) && !el.querySelector(controls) &&
           all('*', el).every(child => !child.textContent || visible(child))).map(el => el.innerText);
         const echoes = [...new Set([...labels, ...texts].filter(t => t && t.length <= 10000))];
-        pending = { node, echoes };
+        if (echoes.length > 1 && (explicit.length || settling)) return problem('PENDING_ECHO_MISMATCH');
+        pending = { node, echoes, settling };
         continue;
       }
       const matches = all(image, tile), img = matches[0];
-      if (matches.length !== 1 || all('img.image,[data-media-id]', tile).length !== 1) return uncertain;
+      if (matches.length !== 1 || all('img.image,[data-media-id]', tile).length !== 1) return problem('MEDIA_ID_INVALID');
       const id = img.dataset.mediaId;
-      if (!media.test(id) || seen.has(id.toLowerCase())) return uncertain;
-      if (!img.complete) return loading;
+      if (!media.test(id) || seen.has(id.toLowerCase())) return problem('MEDIA_ID_INVALID');
+      if (!img.complete) return settling ? bounds : loading;
       if (!img.naturalWidth || !fits(img, viewport.getBoundingClientRect())) return uncertain;
       seen.add(id.toLowerCase());
       ids.push(id);
@@ -173,17 +188,21 @@ export function bindFlowWebBaseline({ targetUrl, baseline, snapshot = false, pro
     const result = read();
     if (result.state !== 'pending') return result;
     if (!promptDigest) return uncertain;
-    if (!result.echoes.length) return loading;
+    if (!result.echoes.length) return result.settling ? bounds : { state: 'pending', ids: result.ids, echo: false };
     const hashes = await Promise.all(result.echoes.map(async text => {
       const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
       return Array.from(new Uint8Array(bytes), b => b.toString(16).padStart(2, '0')).join('');
     }));
+    if (!hashes.includes(promptDigest)) return problem('PENDING_ECHO_MISMATCH');
     const current = read();
-    if (current.state !== 'pending' || result.node !== current.node) return loading;
-    if (result.ids.length !== current.ids.length || result.ids.some(id => !current.ids.includes(id)) ||
-        !hashes.some((hash, i) => hash === promptDigest && current.echoes.includes(result.echoes[i])))
-      return uncertain;
-    return { state: 'pending', ids: current.ids };
+    if (current.state === 'wrong' || current.state === 'ambiguous') return current;
+    if (current.state !== 'pending' || result.node !== current.node)
+      return result.settling || current.settling ? bounds : loading;
+    if (result.ids.length !== current.ids.length || result.ids.some(id => !current.ids.includes(id)))
+      return problem('BASELINE_CHANGED');
+    if (!hashes.some((hash, i) => hash === promptDigest && current.echoes.includes(result.echoes[i])))
+      return problem('PENDING_ECHO_MISMATCH');
+    return { state: 'pending', ids: current.ids, echo: true, settling: result.settling || current.settling };
   }
   return observe();
 }
@@ -201,32 +220,50 @@ export async function readFlowWebBaseline(page, targetUrl) {
   throw Object.assign(new Error(code), { code });
 }
 
+const reasons = new Set(['GALLERY_STRUCTURE', 'GALLERY_BOUNDS', 'UNSUPPORTED_TILE',
+  'COMPETING_TILES', 'BASELINE_CHANGED', 'PENDING_ECHO_MISMATCH', 'MEDIA_ID_INVALID']);
+const ambiguous = reason => ({ state: 'ambiguous', reason });
+const waiting = reason => ({ state: 'waiting', reason });
+
 export async function observeFlowWebJob(page, targetUrl, baseline, { promptDigest, cardId } = {}) {
-  const ambiguous = { state: 'ambiguous' }, waiting = { state: 'waiting' };
   if (!validIds(baseline) || typeof promptDigest !== 'string' || !/^[a-f0-9]{64}$/.test(promptDigest) ||
-      (cardId != null && !validIds([...baseline, cardId]))) return ambiguous;
+      (cardId != null && !validIds([...baseline, cardId]))) return ambiguous('INVALID_EVIDENCE');
+  let phase = 'OBSERVE_FAILED';
   try {
     const result = await snapshot(page, targetUrl, promptDigest);
-    if (result.state === 'waiting') return waiting;
-    if (!validIds(result.ids) || !baseline.every(id => result.ids.includes(id))) return ambiguous;
+    if (result.state === 'wrong') return ambiguous('WRONG_PROJECT');
+    if (result.state === 'waiting') return waiting('RENDERING');
+    if (result.state === 'ambiguous')
+      return ambiguous(reasons.has(result.reason) ? result.reason : 'GALLERY_STRUCTURE');
+    if (!validIds(result.ids)) return ambiguous('MEDIA_ID_INVALID');
+    if (!baseline.every(id => result.ids.includes(id))) return ambiguous('BASELINE_CHANGED');
     const fresh = result.ids.filter(id => !baseline.includes(id));
-    if (result.state === 'pending')
-      return fresh.length || cardId != null ? ambiguous : { state: 'pending', accepted: true };
-    if (result.state !== 'ready' || fresh.length > 1) return ambiguous;
-    if (!fresh.length) return waiting;
+    if (result.state === 'pending') {
+      if (fresh.length) return ambiguous('COMPETING_TILES');
+      if (cardId != null) return ambiguous('PIN_MISMATCH');
+      if (result.echo !== true) return waiting('PENDING_ECHO_MISSING');
+      if (result.settling) return waiting('LAYOUT_SETTLING');
+      return { state: 'pending', accepted: true };
+    }
+    if (result.state !== 'ready') return ambiguous('GALLERY_STRUCTURE');
+    if (fresh.length > 1) return ambiguous('COMPETING_TILES');
+    if (!fresh.length) return waiting('NO_NEW_TILE');
     const [id] = fresh;
-    if (cardId != null && cardId !== id) return ambiguous;
+    if (cardId != null && cardId !== id) return ambiguous('PIN_MISMATCH');
 
     // An image may finish before the first poll. Titles are not evidence. Only
     // the exact media's same-project editor can prove the original prompt.
+    phase = 'DETAIL_UNVERIFIED';
     const verified = await verifyFlowWebResult(page, targetUrl, id, promptDigest);
+    phase = 'RESTORE_CHANGED';
     const restored = await snapshot(page, targetUrl);
-    if (restored.state === 'waiting') return waiting;
+    if (restored.state === 'wrong') return ambiguous('WRONG_PROJECT');
+    if (restored.state === 'waiting') return waiting('RESTORING');
     if (restored.state !== 'ready' || restored.ids.length !== result.ids.length ||
-        !result.ids.every(key => restored.ids.includes(key))) return ambiguous;
+        !result.ids.every(key => restored.ids.includes(key))) return ambiguous(phase);
     return { ...verified, accepted: true };
-  } catch {
+  } catch (error) {
     // Playwright errors may contain signed URLs, project text or the prompt.
-    return ambiguous;
+    return ambiguous(error?.code === 'WRONG_PROJECT' ? 'WRONG_PROJECT' : phase);
   }
 }

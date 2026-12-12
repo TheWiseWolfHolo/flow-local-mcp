@@ -1,7 +1,7 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp,writeFile,rm } from 'node:fs/promises';
+import { mkdtemp,writeFile,rm,mkdir,symlink,access } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { loadConfig } from '../src/config.mjs';
@@ -49,4 +49,21 @@ test('existing-image verification sends only a hashed prompt to its browser and 
   assert.deepEqual(observed,Array(2).fill({mediaId:id,digest:sha(expectedPrompt)}));
   outside=true;
   await assert.rejects(c.downloadWebOriginal({mediaId:id,expectedPrompt}),{code:'OUTPUT_INVALID'});
+});
+
+test('an intermediate web result junction cannot create an external output directory',async t=>{
+  const root=await mkdtemp(join(tmpdir(),'flow-web-link-'));
+  const file=join(root,'test.json');
+  await writeFile(file,JSON.stringify(configBase));
+  const cfg=loadConfig(file), id='12345678-1234-1234-1234-123456789abc';
+  const external=join(root,'external');
+  await mkdir(external);
+  const controller=createController(cfg,()=>({
+    async downloadWebOriginal(){assert.fail('Unsafe path reached browser');},
+    async close(){},
+  }));
+  t.after(async()=>{await controller.close();await rm(root,{recursive:true,force:true,maxRetries:3});});
+  await symlink(external,join(cfg.outputDir,'web-originals'),process.platform==='win32'?'junction':'dir');
+  await assert.rejects(controller.downloadWebOriginal({mediaId:id,expectedPrompt:'synthetic'}),{code:'OUTPUT_INVALID'});
+  await assert.rejects(access(join(external,id)),{code:'ENOENT'});
 });

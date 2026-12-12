@@ -2,6 +2,7 @@
   "name": "flow-local-mcp",
   "version": "0.1.0",
   "private": true,
+  "license": "MIT",
   "description": "Local MCP and CLI for explicitly configured Google Flow UI workflows",
   "type": "module",
   "engines": {"node": ">=22.13.0"},

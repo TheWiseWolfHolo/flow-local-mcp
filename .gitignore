@@ -9,3 +9,14 @@ test-results/
 /inputs/
 /outputs/
 /jobs/
+# Local credentials, browser captures and machine-specific configuration
+.env
+.env.*
+!.env.example
+flow.config.*.json
+!flow.config.*.example.json
+*.har
+*.log
+*.db
+artifacts/
+playwright/.auth/

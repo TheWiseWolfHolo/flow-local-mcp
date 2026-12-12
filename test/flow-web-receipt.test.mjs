@@ -85,7 +85,7 @@ test('only a verified project empty state permits an empty baseline; a draft is 
   const { page, render, baseline, rejected, observe, clicks } = await fixture(t);
   await render(blank);
   assert.deepEqual(await baseline(), []);
-  assert.deepEqual(await observe(), { state: 'waiting' });
+  assert.deepEqual(await observe(), { state: 'waiting', reason: 'NO_NEW_TILE' });
   await page.evaluate(() => document.querySelector('flow-prompt-box').hidden = true);
   await rejected();
   for (const html of ['', '<div hidden>' + blank + '</div>', '<div contenteditable>' + blank + '</div>',
@@ -104,7 +104,7 @@ test('only a verified project empty state permits an empty baseline; a draft is 
   await rejected();
   await page.evaluate(() => history.pushState(null, '', '?other'));
   await assert.rejects(baseline(), { code: 'WRONG_PROJECT' });
-  assert.deepEqual(await observe(), { state: 'ambiguous' });
+  assert.deepEqual(await observe(), { state: 'ambiguous', reason: 'WRONG_PROJECT' });
 });
 
 test('complete bounded image gallery, no missing, duplicate, hidden, virtualized or unidentified cards', { skip }, async t => {
@@ -190,13 +190,13 @@ test('exact text or accessible name proves a pending UI receipt, never an invent
   for (const mode of ['text', 'label']) {
     await render(grid(image(old) + pending), mode);
     assert.deepEqual(await observe([old]), { state: 'pending', accepted: true });
-    assert.deepEqual(await observe([old], fresh), { state: 'ambiguous' });
+    assert.deepEqual(await observe([old], fresh), { state: 'ambiguous', reason: 'PIN_MISMATCH' });
     assert.deepEqual(await clicks(), []);
   }
   await render(grid(pending), 'missing');
-  assert.deepEqual(await observe(), { state: 'waiting' });
+  assert.deepEqual(await observe(), { state: 'waiting', reason: 'PENDING_ECHO_MISSING' });
   await render(grid(pending), 'trim');
-  assert.deepEqual(await observe(), { state: 'ambiguous' });
+  assert.deepEqual(await observe(), { state: 'ambiguous', reason: 'PENDING_ECHO_MISMATCH' });
   for (const variant of ['hidden', 'opacity', 'aria']) {
     await render(grid(pending));
     await page.evaluate(mode => {
@@ -210,28 +210,88 @@ test('exact text or accessible name proves a pending UI receipt, never an invent
   assert.deepEqual(await clicks(), []);
 });
 
+test('a single matching pending tile may settle, but cannot authorize dispatch or prove acceptance yet', { skip }, async t => {
+  const { page, render, rejected, observe, clicks } = await fixture(t);
+  const guard = await page.evaluateHandle(bindFlowWebBaseline, { targetUrl: target, baseline: [old] });
+  try {
+    for (const mode of ['clip', 'footer']) {
+      await render(grid(image(old) + pending));
+      await page.evaluate(mode => {
+        if (mode === 'clip') {
+          document.querySelector('flow-pending-tile').parentElement.style.transform = 'translateY(-8px)';
+          return;
+        }
+        const [wrapper, spacer] = document.querySelector('.tiles-container').children;
+        const footer = document.createElement('div');
+        footer.className = 'tile-view-footer';
+        footer.style.height = '200px';
+        wrapper.append(footer);
+        spacer.style.height = '150px'; // Measured row is still 160px.
+      }, mode);
+      await rejected();
+      assert.equal(await guard.evaluate(check => check()), false);
+      assert.deepEqual(await observe([old]), { state: 'waiting', reason: 'LAYOUT_SETTLING' });
+      await page.evaluate(mode => {
+        if (mode === 'clip') document.querySelector('flow-pending-tile').parentElement.style.transform = '';
+        else document.querySelector('.cdk-virtual-scroll-spacer').style.height = '160px';
+      }, mode);
+      assert.deepEqual(await observe([old]), { state: 'pending', accepted: true });
+      assert.equal(await guard.evaluate(check => check()), false);
+      assert.deepEqual(await clicks(), []);
+    }
+  } finally { await guard.dispose(); }
+});
+
+test('layout animation never excuses conflicting evidence or opaque cards', { skip }, async t => {
+  const { page, render, observe, clicks } = await fixture(t);
+  for (const [cards, variant, reason] of [
+    [image(old) + pending, 'trim', 'PENDING_ECHO_MISMATCH'],
+    [image(old) + pending, 'conflict', 'PENDING_ECHO_MISMATCH'],
+    [image(other) + pending, 'text', 'BASELINE_CHANGED'],
+    [image(old) + image(other) + pending, 'text', 'COMPETING_TILES'],
+    [image(old) + pending, 'missing', 'GALLERY_BOUNDS'],
+    [image(old) + pending, 'unloaded', 'GALLERY_BOUNDS'],
+    [image(old) + pending + pending, 'text', 'GALLERY_BOUNDS'],
+    [image(old) + pending + card('unidentified'), 'text', 'UNSUPPORTED_TILE'],
+    [image(old) + pending + image(old), 'text', 'MEDIA_ID_INVALID'],
+  ]) {
+    await render(grid(cards), variant);
+    await page.evaluate(mode => {
+      const tile = document.querySelector('flow-pending-tile').parentElement;
+      if (mode === 'conflict') tile.setAttribute('aria-label', 'different visible name');
+      if (mode === 'unloaded') Object.defineProperty(document.querySelector('img'), 'complete', { value: false });
+      tile.style.transform = 'translateY(-8px)';
+    }, variant);
+    assert.deepEqual(await observe([old]), { state: 'ambiguous', reason });
+    assert.deepEqual(await clicks(), []);
+  }
+});
+
 test('no receipt for an old result, disappearing baseline, competing or unpinned replacement', { skip }, async t => {
   const { render, observe, clicks } = await fixture(t);
   await render(grid(image(old)));
-  assert.deepEqual(await observe([old]), { state: 'waiting' });
-  assert.deepEqual(await observe([fresh]), { state: 'ambiguous' });
-  assert.deepEqual(await observe([], fresh), { state: 'ambiguous' });
-  assert.deepEqual(await observe([old, old]), { state: 'ambiguous' });
+  assert.deepEqual(await observe([old]), { state: 'waiting', reason: 'NO_NEW_TILE' });
+  assert.deepEqual(await observe([fresh]), { state: 'ambiguous', reason: 'BASELINE_CHANGED' });
+  assert.deepEqual(await observe([], fresh), { state: 'ambiguous', reason: 'PIN_MISMATCH' });
+  assert.deepEqual(await observe([old, old]), { state: 'ambiguous', reason: 'INVALID_EVIDENCE' });
   assert.deepEqual(await clicks(), []);
-  for (const cards of [pending + pending, pending + image(fresh), image(fresh) + image(other),
-    image(fresh) + card('unknown'), image(fresh) + image(fresh)]) {
+  for (const [cards, reason] of [
+    [pending + pending, 'COMPETING_TILES'], [pending + image(fresh), 'COMPETING_TILES'],
+    [image(fresh) + image(other), 'COMPETING_TILES'], [image(fresh) + card('unknown'), 'UNSUPPORTED_TILE'],
+    [image(fresh) + image(fresh), 'MEDIA_ID_INVALID']]) {
     await render(grid(image(old) + cards));
-    assert.deepEqual(await observe([old]), { state: 'ambiguous' });
+    assert.deepEqual(await observe([old]), { state: 'ambiguous', reason });
     assert.deepEqual(await clicks(), []);
   }
 });
 
 test('fast completion requires the one new media editor, exact prompt, unchanged project and restored gallery', { skip }, async t => {
   const { page, render, observe, clicks } = await fixture(t);
+  const reasons = { 'not-this': 'DETAIL_UNVERIFIED', late: 'RESTORE_CHANGED', wrong: 'WRONG_PROJECT' };
   for (const variant of ['match', 'not-this', 'late', 'wrong']) {
     await render(grid(image(fresh) + image(old)), variant);
     assert.deepEqual(await observe([old]), variant === 'match' ?
-      { state: 'completed', cardId: fresh, accepted: true } : { state: 'ambiguous' }, variant);
+      { state: 'completed', cardId: fresh, accepted: true } : { state: 'ambiguous', reason: reasons[variant] }, variant);
     assert.deepEqual(await clicks(), [fresh]);
     if (variant !== 'wrong') assert.equal(page.url(), target);
   }
@@ -240,5 +300,9 @@ test('fast completion requires the one new media editor, exact prompt, unchanged
 test('private browser failure details never escape the receipt adapter', async () => {
   const page = { url: () => target, evaluate: async () => { throw Error(prompt); } };
   await assert.rejects(readFlowWebBaseline(page, target), { code: 'LOW_CONFIDENCE', message: 'LOW_CONFIDENCE' });
-  assert.deepEqual(await observeFlowWebJob(page, target, [], { promptDigest }), { state: 'ambiguous' });
+  assert.deepEqual(await observeFlowWebJob(page, target, [], { promptDigest }),
+    { state: 'ambiguous', reason: 'OBSERVE_FAILED' });
+  page.evaluate = async () => ({ state: 'ambiguous', reason: prompt });
+  assert.deepEqual(await observeFlowWebJob(page, target, [], { promptDigest }),
+    { state: 'ambiguous', reason: 'GALLERY_STRUCTURE' });
 });

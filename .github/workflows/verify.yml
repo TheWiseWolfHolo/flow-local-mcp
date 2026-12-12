@@ -1,21 +1,30 @@
 name: Verify offline
 on:
+  workflow_dispatch:
   push:
+    branches: [main]
+    paths: ['src/**', 'test/**', 'package*.json', '.github/workflows/verify.yml']
   pull_request:
+    paths: ['src/**', 'test/**', 'package*.json', '.github/workflows/verify.yml']
 permissions:
   contents: read
+concurrency:
+  group: verify-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 jobs:
   verify:
+    timeout-minutes: 12
     strategy:
       matrix:
         runner: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
-          cache: npm
       - run: npm ci --ignore-scripts
       - if: runner.os == 'Linux'
         run: npx playwright install --with-deps chromium

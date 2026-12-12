@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { mkdtemp,rm,mkdir,realpath } from 'node:fs/promises';
+import { mkdtemp,rm,mkdir,realpath,lstat } from 'node:fs/promises';
 import { join,relative,isAbsolute,sep } from 'node:path';
 import { jobSpec,safeKey,jobIdSchema,flowMediaId,webResultPrompt,fault,safeError } from './config.mjs';
 import { refsFor,sha } from './assets.mjs';
@@ -144,6 +144,27 @@ export function createController(config, createAdapter, {receiptWaitMs=25000,rec
     store.update("UPDATE jobs SET state='unknown',owner_pid=NULL,note='RECEIPT_UNCONFIRMED' WHERE id=? AND state='submitted'",id);
     return publicJob(row(id));
   }
+  // The config resolves the root natively up front. Verify every descendant
+  // before creating the next one, so a junction cannot create files elsewhere.
+  async function checkedOutputDirectory(...segments) {
+    try {
+      const dirRoot=await realpath(config.outputDir);
+      const rootStat=await lstat(config.outputDir);
+      if(rootStat.isSymbolicLink()||!rootStat.isDirectory()||relative(config.outputDir,dirRoot)!=='')
+        throw fault('OUTPUT_INVALID','The configured output root has changed.');
+      let dir=dirRoot;
+      for(const segment of segments){
+        if(!cardSafe(segment)) throw fault('OUTPUT_INVALID','Unexpected output path component.');
+        const next=join(dir,segment);
+        try{await mkdir(next,{mode:0o700});}catch(e){if(e.code!=='EEXIST') throw e;}
+        const st=await lstat(next), canonical=await realpath(next);
+        if(st.isSymbolicLink()||!st.isDirectory()||relative(next,canonical)!=='')
+          throw fault('OUTPUT_INVALID','Result directory cannot be a link.');
+        dir=canonical;
+      }
+      return {dirRoot,dir};
+    } catch(e){if(e?.code==='OUTPUT_INVALID') throw e; throw fault('OUTPUT_INVALID','Cannot safely create the result directory.');}
+  }
   function verifyWebRequest(input) {
     if (!config.flowWebInspection) throw fault('NOT_SUPPORTED','The current Flow web inspection profile is not enabled.');
     return {mediaId:flowMediaId.parse(input.mediaId),promptDigest:sha(webResultPrompt.parse(input.expectedPrompt))};
@@ -157,11 +178,9 @@ export function createController(config, createAdapter, {receiptWaitMs=25000,rec
     async downloadWebOriginal(input) {
       const {mediaId,promptDigest}=verifyWebRequest(input);
       return useBrowser(async b=>{
-        const dir=join(config.outputDir,'web-originals',mediaId);
-        await mkdir(dir,{recursive:true,mode:0o700});
-        if(await realpath(dir)!==dir) throw fault('OUTPUT_INVALID','Result directory cannot be a link.');
+        const {dir,dirRoot}=await checkedOutputDirectory('web-originals',mediaId);
         const result=await b.downloadWebOriginal(mediaId,promptDigest,dir);
-        const file=relative(config.outputDir,result.path);
+        const file=relative(dirRoot,result.path);
         if (!file.startsWith(join('web-originals',mediaId)+sep) || file.split(sep).length!==3 ||
           isAbsolute(file) || !Number.isSafeInteger(result.bytes) || result.bytes<=0) {
           throw fault('OUTPUT_INVALID','Unexpected result file.');
@@ -313,11 +332,10 @@ export function createController(config, createAdapter, {receiptWaitMs=25000,rec
         if(r.state!=='completed'||!cardSafe(r.card_id)) throw fault('LOW_CONFIDENCE','No verified completed result card for this job.');
         if(typeof (r.route===flowWebRoute?b.downloadWebOriginal:b.download)!=='function')
           throw fault('NOT_SUPPORTED','No download control for this profile.');
-        const dir=join(config.outputDir,r.id);await mkdir(dir,{recursive:true,mode:0o700});
-        if(await realpath(dir)!==dir) throw fault('OUTPUT_INVALID','Result directory cannot be a link.');
+        const {dir,dirRoot}=await checkedOutputDirectory(r.id);
         const out=r.route===flowWebRoute?await b.downloadWebOriginal(r.card_id,r.prompt_hash,dir)
           :await b.download(r.card_id,{outputDir:dir,promptDigest:r.prompt_hash,kind:r.kind});
-        const name=relative(config.outputDir,out.path);
+        const name=relative(dirRoot,out.path);
         if(!name.startsWith(r.id+sep) || isAbsolute(name) || name.split(sep).length!==2) throw fault('OUTPUT_INVALID','Unexpected output path.');
         return {jobId:id,file:name,bytes:out.bytes};
       });

@@ -88,7 +88,7 @@ export function loadConfig(path = process.env.FLOW_CONFIG || './flow.config.json
   const inputDir = resolve(base,v.inputDir), outputDir = resolve(base,v.outputDir);
   const roots = [stateDir,inputDir,outputDir].map(p => {
     mkdirSync(p,{recursive:true,mode:0o700});
-    return realpathSync(p);
+    return realpathSync.native(p);
   });
   const nested = (a,b) => {
     const d = relative(a,b);
