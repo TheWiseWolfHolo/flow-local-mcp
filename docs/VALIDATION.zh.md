@@ -1,6 +1,6 @@
 # 0.1.0 验证记录
 
-日期：2026-12-12。环境：Linux x64、Node 24.24.0、Playwright 1.66.0、Chromium 158.0.8127.0。Windows 原生运行、真实 Flow 页面和账号权益都未实测。仓库随附 Windows/Linux CI 配置，但这次没有在 GitHub 运行。
+日期：2026-12-12。环境：Linux x64、Node 24.24.0、Playwright 1.66.0、Chromium 158.0.8127.0。Windows 也已实测：Node 24.22.3、机器上的 Chrome，44 项测试全部通过。GitHub 仓库有 Windows/Linux CI。真实 Flow 帐号与远端生成仍需分别验证。
 
 ## 已验证
 

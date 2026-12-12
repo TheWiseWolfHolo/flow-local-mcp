@@ -18,7 +18,7 @@ const localConfig={
 };
 async function local(t) {
   const dir=await mkdtemp(join(tmpdir(),'gf-transport-'));
-  t.after(()=>rm(dir,{force:true,recursive:true}));
+  t.after(()=>rm(dir,{force:true,recursive:true,maxRetries:3}));
   const config=join(dir,'flow.json'), job=join(dir,'job.json');
   await writeFile(config,JSON.stringify(localConfig));
   await writeFile(job,JSON.stringify(spec));
@@ -26,12 +26,14 @@ async function local(t) {
 }
 
 test('stdio client initialize/list/call: no private operator operations or browser needed to plan',{timeout:12000},async t=>{
-  const {config}=await local(t);
   const client=new Client({name:'transport-test',version:'1.0.0'});
+  // After-hooks run in registration order. Close the SQLite owner before
+  // removing its WAL directory, otherwise Windows keeps jobs.sqlite-shm locked.
+  t.after(()=>client.close());
+  const {config}=await local(t);
   const mcp=new StdioClientTransport({command:process.execPath,args:[entry,'--config',config,'mcp'],stderr:'pipe'});
   let stderr='';
   mcp.stderr?.on('data',b=>{stderr+=b.toString()});
-  t.after(()=>client.close());
   await client.connect(mcp);
   const list=await client.listTools();
   assert.deepEqual(list.tools.map(t=>t.name),['flow_doctor','flow_plan','flow_submit','flow_status','flow_download','flow_release_browser']);
