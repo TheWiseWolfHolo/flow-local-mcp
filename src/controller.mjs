@@ -1,0 +1,236 @@
+import { randomUUID } from 'node:crypto';
+import { mkdtemp,rm,mkdir,realpath } from 'node:fs/promises';
+import { join,relative,isAbsolute,sep } from 'node:path';
+import { jobSpec,safeKey,jobIdSchema,fault,safeError } from './config.mjs';
+import { refsFor,sha } from './assets.mjs';
+import { openStore,reserve,pidAlive } from './store.mjs';
+
+const busyStatuses = "'preparing','submitting','submitted','unknown','pending','running','ambiguous'";
+const canonical = value => value === undefined ? undefined : value && typeof value==='object' ?
+  (Array.isArray(value)?value.map(canonical):Object.fromEntries(Object.keys(value).sort().filter(k=>value[k]!==undefined).map(k=>[k,canonical(value[k])]))) : value;
+const digest = obj => sha(JSON.stringify(canonical(obj)));
+const cardSafe = id => typeof id === 'string' && /^[A-Za-z0-9_-]{1,200}$/.test(id);
+function effectivePrompt(spec) {
+  if(spec.kind!=='depth') return spec.prompt;
+  return 'Create a monochrome relative depth-map preview from the single reference image. Preserve its crop, viewpoint, geometry, silhouettes and relative occlusions. Use dark gray for nearer visible surfaces and increasingly light gray for farther ones; use tones only for depth, not texture, shadow, or material color. Do not add labels or objects. This is a visual estimate, not a measurement. User preference: '+spec.prompt;
+}
+function publicJob(r) {
+  return {jobId:r.id,state:r.state,kind:r.kind,model:r.model,references:r.ref_count,
+    maxCredits:r.max_credits, uiQuote:r.quoted, approvalAt:r.approved, createdAt:r.created,
+    ...(r.kind==='depth'?{method:'prompt_estimate'}:{}),...(r.note?{note:r.note}:{}),...(r.card_id?{cardId:r.card_id}:{})};
+}
+
+export function createController(config, createAdapter) {
+  if (typeof createAdapter!=='function') throw new TypeError('Adapter required');
+  const store=openStore(config.stateDir), owner=randomUUID();
+  // project is keyed by canonical project ID so an old origin alias cannot reset limits.
+  const project=sha(new URL(config.targetUrl).pathname.replace(/\/$/,'').split('/').at(-1));
+  const contract=digest({url:config.targetUrl, bindings:config.bindings});
+  let browser, timer, owns=false, tail=Promise.resolve(), closed=false;
+  const remembered = new Map();
+  function seq(fn) {
+    const n=tail.then(fn);
+    tail=n.catch(()=>{});
+    return n;
+  }
+  function take() {
+    if (closed) throw fault('BUSY','Controller is closed.');
+    store.tx(()=>{
+      const active=store.one('SELECT owner,pid FROM browser_lock WHERE id=1');
+      if (active && active.owner!==owner && pidAlive(active.pid)) throw fault('BUSY','Another local process owns the browser profile. Close it or wait for its idle timeout.');
+      store.update('INSERT OR REPLACE INTO browser_lock (id,owner,pid) VALUES (1,?,?)',owner,process.pid);
+    });
+    owns=true;
+    browser ??= createAdapter(config);
+    return browser;
+  }
+  async function release() {
+    clearTimeout(timer);
+    timer=undefined;
+    if (!owns) return;
+    try { await browser?.close(); }
+    finally {
+      browser=undefined;
+      store.update('DELETE FROM browser_lock WHERE owner=?',owner);
+      owns=false;
+    }
+  }
+  function useBrowser(operation) {
+    return seq(async()=>{
+      clearTimeout(timer);
+      try { return await operation(take()); }
+      finally {
+        if (owns) {
+          timer=setTimeout(()=>{void seq(release).catch(()=>{});}, config.browserIdleSeconds*1000);
+          timer.unref();
+        }
+      }
+    });
+  }
+  function row(id) {
+    const r=store.get(jobIdSchema.parse(id));
+    if (!r || r.project_hash!==project) throw fault('NOT_FOUND','No matching local job in this project.');
+    return r;
+  }
+  async function readSpec(input,staging) {
+    const spec=jobSpec.parse(input);
+    if(!config.allowedKinds.includes(spec.kind)) throw fault('NOT_SUPPORTED','This workflow was not enabled in local configuration.');
+    if(spec.maxCredits>config.policy.perJobCredits) throw fault('BUDGET_LIMIT','Job maximum exceeds the configured per-job ceiling.');
+    const assets=await refsFor(config.inputDir,spec.references,staging);
+    const specHash=digest({contract,...spec,prompt:effectivePrompt(spec),references:assets.map(({name,hash,bytes})=>({name,hash,bytes}))});
+    return {spec,assets,specHash};
+  }
+  const controller = {
+    async doctor() { return useBrowser(b=>b.inspect()); },
+    async plan({requestId, spec:input}) {
+      const key=sha(safeKey.parse(requestId));
+      const {spec,specHash}=await readSpec(input);
+      const saved=store.tx(()=>{
+        const r=store.one('SELECT * FROM jobs WHERE request_key=?',key);
+        if(r) {
+          if(r.spec_hash!==specHash || r.project_hash!==project) throw fault('CONFLICT','Request ID already belongs to a different spec or project.');
+          return {...publicJob(r),reused:true};
+        }
+        const id=randomUUID().replaceAll('-','');
+        store.update('INSERT INTO jobs (id,request_key,spec_hash,prompt_hash,project_hash,kind,model,ref_count,max_credits,state,created) VALUES (?,?,?,?,?,?,?,?,?,?,?)',
+          id,key,specHash,sha(effectivePrompt(spec)),project,spec.kind,spec.model,spec.references.length,spec.maxCredits,'planned',store.now());
+        return {...publicJob(row(id)),approval:config.policy.mode,uploadsReferences:spec.references.length>0};
+      });
+      const now=store.now();
+      for (const [k,v] of remembered) if(v.expires<now) remembered.delete(k);
+      if (!saved.reused || ['planned','approved','blocked'].includes(saved.state)) {
+        remembered.delete(saved.jobId);
+        remembered.set(saved.jobId,{spec,expires:now+60*60000});
+        if(remembered.size>32) remembered.delete(remembered.keys().next().value);
+      }
+      return saved;
+    },
+    async approve(id,input) {
+      const {specHash}=await readSpec(input);
+      return store.tx(()=>{
+        const r=row(id);
+        if(r.spec_hash!==specHash) throw fault('CONFLICT','This specification or its reference bytes do not match the planned job.');
+        if(!['planned','approved','blocked'].includes(r.state)) throw fault('CONFLICT','A job already attempted or currently running cannot be approved again.');
+        store.update("UPDATE jobs SET approved=?, state='approved', note=NULL WHERE id=?",store.now(),id);
+        return publicJob(row(id));
+      });
+    },
+    async submit({jobId:id, spec:input}) {
+      const current=row(id);
+      if(current.attempt!==null || current.state==='abandoned') return {...publicJob(current),reused:true};
+      if(config.policy.mode==='operator' && (!current.approved || store.now()-current.approved>config.policy.approvalMinutes*60000))
+        throw fault('NOT_APPROVED','Run local approve for this job. Approval expires and is not an MCP tool.');
+      const memory=remembered.get(id);
+      const effective=input??(memory&&memory.expires>=store.now()?memory.spec:undefined);
+      if(config.liveUiEnabled!==true) throw fault('FORBIDDEN','Live UI submission is disabled by local configuration.');
+      if(!effective) throw fault('BAD_REQUEST','Supply the original spec again; the in-memory copy is not available.');
+      return useBrowser(async b=>{
+        // Repeating an already attempted ID does not read/stage references again.
+        const existing=row(id);
+        if(existing.attempt!==null || existing.state==='abandoned') return {...publicJob(existing),reused:true};
+        const r=store.tx(()=>{
+          const current=row(id);
+          if(current.attempt!==null || current.state==='abandoned') return current;
+          if(config.policy.mode==='operator' && (!current.approved || store.now()-current.approved>config.policy.approvalMinutes*60000))
+            throw fault('NOT_APPROVED','Run local approve for this job. Approval expires and is not an MCP tool.');
+          const active=store.one(`SELECT id,state,owner_pid FROM jobs WHERE project_hash=? AND id<>? AND state IN (${busyStatuses}) LIMIT 1`,project,id);
+          if(active) throw fault('BUSY','Another job still owns the project. Check its status or reconcile it in Flow.');
+          store.update("UPDATE jobs SET state='preparing', owner_pid=?, note=NULL WHERE id=?",process.pid,id);
+          return current;
+        });
+        if(r.attempt!==null || r.state==='abandoned') return {...publicJob(r),reused:true};
+        let stage, phase='prepare';
+        try {
+          const {spec,specHash}=await readSpec(effective);
+          if(specHash!==r.spec_hash) throw fault('CONFLICT','The spec, reference bytes, or browser profile bindings changed after planning. Do not reuse this approval.');
+          // Check count/budget before any UI work. Quoted use is checked again just before dispatch.
+          const daily=store.one('SELECT count(*) attempts, coalesce(sum(quoted),0) used FROM jobs WHERE attempt>? AND project_hash=?',store.now()-86400000,project);
+          if(daily.attempts>=config.policy.rolling24hJobs || daily.used>config.policy.rolling24hCredits)
+            throw fault('BUDGET_LIMIT','Local rolling limit reached.');
+          let assets=[];
+          if(spec.references.length) {
+            stage=await mkdtemp(join(config.stateDir,'stage-'));
+            const staged=await readSpec(effective,stage);
+            if(staged.specHash!==r.spec_hash) throw fault('ASSET_INVALID','Reference changed before staging; no files were submitted.');
+            assets=staged.assets.map(x=>x.staged);
+          }
+          const allowedCredits=Math.min(spec.maxCredits,config.policy.perJobCredits,config.policy.rolling24hCredits-daily.used);
+          const ui=await b.prepare({...spec,kind:spec.kind==='depth'?'edit':spec.kind,prompt:effectivePrompt(spec),maxCredits:allowedCredits,references:assets});
+          if (!Number.isSafeInteger(ui?.credits)||ui.credits<0||ui.credits>allowedCredits ||
+              !Array.isArray(ui.baseline)||ui.baseline.length>5000||ui.baseline.some(x=>!cardSafe(x))||new Set(ui.baseline).size!==ui.baseline.length) {
+            throw fault('CREDIT_LIMIT','Cannot verify both a usable result baseline and an in-budget total UI quote.');
+          }
+          store.tx(()=>{
+            const current=row(id);
+            if(config.policy.mode==='operator' && (!current.approved || store.now()-current.approved>config.policy.approvalMinutes*60000))
+              throw fault('NOT_APPROVED','The local approval expired while preparing. No submit click was attempted.');
+            reserve(store,project,id,ui.credits,config.policy);
+            store.update('UPDATE jobs SET baseline=? WHERE id=?',JSON.stringify(ui.baseline),id);
+          });
+          phase='dispatch';
+          remembered.delete(id);
+          await b.click();
+          // A successful DOM click does not prove Google accepted anything.
+          store.update("UPDATE jobs SET state='submitted', owner_pid=NULL WHERE id=?",id);
+          return publicJob(row(id));
+        } catch(e) {
+          const summary=safeError(e);
+          if(phase==='dispatch') {
+            store.update("UPDATE jobs SET state='unknown', owner_pid=NULL, note=? WHERE id=?",summary.code,id);
+            return publicJob(row(id));
+          }
+          store.update("UPDATE jobs SET state='blocked', owner_pid=NULL, note=? WHERE id=?",summary.code,id);
+          throw fault(summary.code,summary.message);
+        } finally {
+          if(stage) { try {await rm(stage,{recursive:true,force:true});} catch { /* local owner can remove orphan staging */ } }
+        }
+      });
+    },
+    status(id,{refresh=false}={}) {
+      if(!refresh) return Promise.resolve(publicJob(row(id)));
+      return useBrowser(async b=>{
+        const r=row(id);
+        if(!r.attempt || r.state==='ambiguous' || !busyStatuses.includes("'"+r.state+"'")) return publicJob(r);
+        if(r.state==='submitting' && pidAlive(r.owner_pid)) throw fault('BUSY','The local submission is still in progress.');
+        if(!r.baseline) return publicJob(r);
+        const baseline=JSON.parse(r.baseline);
+        const result=await b.observe(baseline,{promptDigest:r.prompt_hash,cardId:r.card_id??undefined});
+        const hasCard=cardSafe(result?.cardId) && !baseline.includes(result.cardId) && (!r.card_id || r.card_id===result.cardId);
+        if(result?.state==='ambiguous' || (result?.cardId && !hasCard)) {
+          store.update("UPDATE jobs SET state='ambiguous',note='RESULT_AMBIGUOUS' WHERE id=? AND state<>'abandoned'",id);
+        } else if (hasCard && ['pending','running','completed','failed'].includes(result?.state)) {
+          store.update("UPDATE jobs SET state=?,card_id=?,note=NULL,owner_pid=NULL WHERE id=? AND state<>'abandoned'",result.state,result.cardId,id);
+        } else if(r.state==='submitting') {
+          store.update("UPDATE jobs SET state='unknown',owner_pid=NULL,note='PROCESS_INTERRUPTED' WHERE id=?",id);
+        }
+        return publicJob(row(id));
+      });
+    },
+    async download(id) {
+      return useBrowser(async b=>{
+        const r=row(id);
+        if(r.state!=='completed'||!cardSafe(r.card_id)) throw fault('LOW_CONFIDENCE','No verified completed result card for this job.');
+        if(typeof b.download!=='function') throw fault('NOT_SUPPORTED','No download control for this profile.');
+        const dir=join(config.outputDir,r.id);await mkdir(dir,{recursive:true,mode:0o700});
+        if(await realpath(dir)!==dir) throw fault('OUTPUT_INVALID','Result directory cannot be a link.');
+        const out=await b.download(r.card_id,{outputDir:dir,promptDigest:r.prompt_hash,kind:r.kind});
+        const name=relative(config.outputDir,out.path);
+        if(!name.startsWith(r.id+sep) || isAbsolute(name) || name.split(sep).length!==2) throw fault('OUTPUT_INVALID','Unexpected output path.');
+        return {jobId:id,file:name,bytes:out.bytes};
+      });
+    },
+    abandon(id) {
+      return store.tx(()=>{
+        const r=row(id);
+        if(['completed','failed','abandoned'].includes(r.state)) return publicJob(r);
+        if(['preparing','submitting'].includes(r.state) && pidAlive(r.owner_pid))
+          throw fault('BUSY','Cannot release a job while its process is still active.');
+        store.update("UPDATE jobs SET state='abandoned',owner_pid=NULL,note='LOCAL_ONLY_NOT_CANCELLED_ON_FLOW' WHERE id=?",id);
+        return publicJob(row(id));
+      });
+    },
+    releaseBrowser(){ return seq(release); },
+    close(){ return seq(async()=>{if (!closed) { closed=true; remembered.clear(); try {await release();} finally {store.close();} }}); }
+  };
+  return controller;
+}

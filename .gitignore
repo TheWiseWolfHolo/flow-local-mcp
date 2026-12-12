@@ -1,0 +1,11 @@
+node_modules/
+.flow/
+flow.config.json
+*.sqlite*
+*.tgz
+*.zip
+playwright-report/
+test-results/
+/inputs/
+/outputs/
+/jobs/

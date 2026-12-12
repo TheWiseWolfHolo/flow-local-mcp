@@ -1,0 +1,18 @@
+{
+  "name": "flow-local-mcp",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Local MCP and CLI for explicitly configured Google Flow UI workflows",
+  "type": "module",
+  "engines": {"node": ">=22.13.0"},
+  "bin": {"flow-local": "./src/cli.mjs"},
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "bench": "node test/bench.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "playwright": "1.66.0",
+    "zod": "4.6.7"
+  }
+}

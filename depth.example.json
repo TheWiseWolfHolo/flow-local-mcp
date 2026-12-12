@@ -1,0 +1,7 @@
+{
+  "kind": "depth",
+  "prompt": "Estimate visible surfaces, and treat transparent windows as surfaces rather than looking through them.",
+  "model": "Nano Banana 3",
+  "references": ["test-scene.png"],
+  "maxCredits": 0
+}
