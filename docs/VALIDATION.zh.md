@@ -1,6 +1,6 @@
 # 0.1.0 验证记录
 
-日期：2026-12-12。环境：Linux x64、Node 24.24.0、Playwright 1.66.0、Chromium 158.0.8127.0。Windows 也已实测：Node 24.22.3、机器上的 Chrome，44 项测试全部通过。GitHub 仓库有 Windows/Linux CI。真实 Flow 帐号与远端生成仍需分别验证。
+日期：2026-12-12。环境：Linux x64、Node 24.24.0、Playwright 1.66.0、Chromium 158.0.8127.0。Windows 也已实测：Node 24.22.3、机器上的 Chrome，44 项测试全部通过。GitHub 仓库有 Windows/Linux CI。下文记录了后续真实 Flow 测试。
 
 ## 已验证
 
@@ -33,3 +33,9 @@ FLOW_REQUIRE_BROWSER_TESTS=1 FLOW_BROWSER_BENCH=1 node --test --test-name-patter
 ```
 
 没有 Playwright 安装的 Chromium 时，可通过 `FLOW_TEST_CHROMIUM` 指定可信本地测试浏览器。实际 Flow 需在用户允许的专用 Chrome 配置里，用空项目完成只读绑定，再验证一次 0 积分 1K 图像、关联、下载和复用。后续才测另有预算的视频与待开发的图层/SVG 适配。
+
+## 同日追加的实网验收（独立 Windows Chrome 配置）
+
+- 用户明确允许一次、上限 0 积分的测试。空白项目切到标准模式，核对 Nano Banana 3、1K、x1 和“Generating will use 0 credits”，人工浏览器工具只点一次。完成后从详情 Download media → 1K Original size (1K) 下载原图：JPEG，1344×756，387,553 字节。没有升频或补跑。
+- 将专用浏览器正常退出后，用登录仍然有效的配置运行本机 MCP。对同一张已完成图，按图块稳定媒体 ID 进入不同 ID 的编辑器详情，再校验原提示词摘要。MCP 从同一原图选项下载并验证，所得文件与浏览器人工下载的 SHA-256 一致。MCP 过程中没有发送第二次生成请求。
+- 网页专用检查例程经真实 MCP 握手读取 Image、Nano Banana 3、1K、x1、16:9 和页面报价 0。它不将短标题当作提示词，不把编辑器 URL 猜成媒体 UUID。实网自动生成仍关闭；Windows 同版本 52 项离线测试全通过。

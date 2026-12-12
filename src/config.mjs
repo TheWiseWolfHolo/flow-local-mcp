@@ -22,6 +22,7 @@ const configSchema = z.object({
   outputDir: z.string().min(1).default('./outputs'),
   allowedKinds: z.array(z.enum(kinds)).min(1).max(kinds.length).default(['image']),
   liveUiEnabled: z.boolean().default(false),
+  flowWebInspection: z.boolean().default(false),
   browserIdleSeconds: z.number().int().min(10).max(1800).default(180),
   timeoutMs: z.number().int().min(1000).max(30000).default(6000),
   policy: billing.default(() => billing.parse({}))
@@ -43,6 +44,8 @@ export const jobSpec = z.object({
 });
 export const safeKey = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.-]{7,119}$/);
 export const jobIdSchema = z.string().regex(/^[a-f0-9]{32}$/);
+export const flowMediaId = z.string().regex(/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i);
+export const webResultPrompt = z.string().min(1).max(10000).refine(p => p.trim() !== '' && !p.includes('\x00'));
 
 export function flowProject(value) {
   let u;
@@ -71,6 +74,9 @@ export function loadConfig(path = process.env.FLOW_CONFIG || './flow.config.json
   const c = configSchema.safeParse(input);
   if (!c.success) throw fault('CONFIG','Invalid configuration fields: '+c.error.issues.map(i=>i.path.join('.')||'root').join(', '));
   const v = c.data, base = dirname(file);
+  if (v.flowWebInspection && (v.liveUiEnabled || new URL(v.targetUrl).hostname !== 'flow.google.com')) {
+    throw fault('CONFIG','The current Flow web profile verifies settings and existing assets only; use flow.google.com and leave liveUiEnabled false.');
+  }
   const stateDir = resolve(base,v.stateDir ?? join(homedir(),'.flow-local-mcp'));
   const inputDir = resolve(base,v.inputDir), outputDir = resolve(base,v.outputDir);
   const roots = [stateDir,inputDir,outputDir].map(p => {

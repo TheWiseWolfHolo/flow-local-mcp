@@ -1,7 +1,7 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
-import { jobSpec,safeKey,jobIdSchema,safeError } from './config.mjs';
+import { jobSpec,safeKey,jobIdSchema,flowMediaId,webResultPrompt,safeError } from './config.mjs';
 
 const read={readOnlyHint:true,destructiveHint:false,idempotentHint:true,openWorldHint:false};
 const localWrite={readOnlyHint:false,destructiveHint:false,idempotentHint:true,openWorldHint:false};
@@ -18,6 +18,11 @@ export function makeServer(controller) {
   register('flow_submit','Submit a previously planned job at most once. May upload only its declared references and spend up to the approved credits. If supplied, spec must exactly match plan; otherwise same-process memory is used. No retry after a possibly dispatched click.',{jobId:jobIdSchema,spec:jobSpec.optional()},externalWrite,args=>controller.submit(args));
   register('flow_status','Read local state or, with refresh=true, look for the correlated job card in Flow. Does not submit. A successful click alone is not completion.',{jobId:jobIdSchema,refresh:z.boolean().optional()}, {...read,openWorldHint:true},({jobId,refresh})=>controller.status(jobId,{refresh}));
   register('flow_download','Download from the confirmed completed result card into the local project output folder. Never shares on Flow. Requires a UI profile with the final download button configured.',{jobId:jobIdSchema}, {readOnlyHint:false,destructiveHint:false,idempotentHint:false,openWorldHint:true},({jobId})=>controller.download(jobId));
+  if (controller.webInspectionEnabled) {
+    const webResultArgs={mediaId:flowMediaId,expectedPrompt:webResultPrompt};
+    register('flow_web_verify_result','Verify one explicitly identified image in the configured Flow project against its exact expected prompt. Does not generate, upload, or return private prompt history.',webResultArgs,{...read,openWorldHint:true},args=>controller.verifyWebResult(args));
+    register('flow_web_download_original','Verify one explicitly identified image and download its 1K original, never upscale, through its Flow detail page into the local output directory. Does not submit a generation.',webResultArgs,{readOnlyHint:false,destructiveHint:false,idempotentHint:false,openWorldHint:true},args=>controller.downloadWebOriginal(args));
+  }
   register('flow_release_browser','Close this MCP server’s dedicated browser session, preserving local profiles and jobs. Does not close the user’s normal Chrome profile.',{},localWrite,async()=>{await controller.releaseBrowser();return {released:true};});
   return server;
 }

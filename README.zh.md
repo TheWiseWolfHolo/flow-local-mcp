@@ -4,6 +4,22 @@
 
 **交付状态：** MCP、CLI、SQLite 作业记录和 Playwright 驱动可运行。随包配置里的 `data-demo-*` 是测试夹具，不是已验证的 Google 生产控件。真正接到 Flow 前，需要为你的网页版配置一次界面绑定并人工验收。没有登录或测试你的 Google 账号，没有消耗真实配额。别把这个版本当成开箱即用的 Flow 插件。
 
+## 真实 Flow 网页接入进展
+
+2026-12-12 在 Windows 的独立 Chrome 会话中，已在空白项目**人工端到端**验证 Nano Banana 3、1K、x1。设置面板显示“Generating will use 0 credits”，最终下载菜单选 `1K Original size (1K)`，文件是 1344×756 的原生 JPEG。没有把这次人工提交当作 MCP 自动提交成功。
+
+当前网页与通用示例不同：积分报价只在设置浮层内；完成时网格卡片把完整提示词换成短标题，详情页才有完整提示词；下载进入详情页后需要明确选取 Original 而不是 Upscaled。要在当前网页检查已有作品，从 [网页校准示例](flow.config.web-inspection.example.json) 配置一个明确项目及专用 Chrome，`flowWebInspection: true` 搭配 `liveUiEnabled: false`。这会启用：
+
+- `flow_doctor`：暂时打开、核对并恢复标准设置浮层，返回当前模型、分辨率、份数和页面报价；不发生成请求。
+- `flow_web_verify_result`：在这个项目中，用明确媒体 ID 和原始提示词做精确核验，不把详情页历史回传给 Agent。
+- `flow_web_download_original`：重新核验同一媒体与提示词，选择原生 1K 下载到 `outputs/web-originals/`；不升频，不新生成。
+
+对应 CLI 是 `doctor`、`verify-web-result MEDIA_ID SPEC.json` 和 `download-web-original MEDIA_ID SPEC.json`。媒体验证仅接受 UUID；不是详情路由末尾的编辑器 ID。结果缺失、提示词不匹配、页面跳转到别的项目、原图菜单歧义均拒绝，不猜测。自动提交没有在这个网页校准模式开启。
+
+### 之后是否每张都要开浏览器
+
+Computer Use 用于实际页面验收和临时人工带路，不是每单的运行引擎；让 MCP 调用本地的 Playwright 驱动即可。一个长驻 stdio MCP 实例按需启动**一个专用有界面 Chrome 会话**，共用页面，默认空闲 180 秒后关闭；`flow_release_browser` 可立即释放，保留登录。隔一段时间再用会重开这个实例、不要求每张登录一次。与之不同，每次直接启动独立 CLI 进程会在该进程结束后释放浏览器。浏览器正在使用时不会再起第二个；接入普通日用 Chrome 或复用用户选定标签页不属于这一版。
+
 ## 支持到哪
 
 | 工作流 | 0.1.0 状态 |

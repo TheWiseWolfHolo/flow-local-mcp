@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { mkdtemp,rm,mkdir,realpath } from 'node:fs/promises';
 import { join,relative,isAbsolute,sep } from 'node:path';
-import { jobSpec,safeKey,jobIdSchema,fault,safeError } from './config.mjs';
+import { jobSpec,safeKey,jobIdSchema,flowMediaId,webResultPrompt,fault,safeError } from './config.mjs';
 import { refsFor,sha } from './assets.mjs';
 import { openStore,reserve,pidAlive } from './store.mjs';
 
@@ -80,7 +80,31 @@ export function createController(config, createAdapter) {
     const specHash=digest({contract,...spec,prompt:effectivePrompt(spec),references:assets.map(({name,hash,bytes})=>({name,hash,bytes}))});
     return {spec,assets,specHash};
   }
+  function verifyWebRequest(input) {
+    if (!config.flowWebInspection) throw fault('NOT_SUPPORTED','The current Flow web inspection profile is not enabled.');
+    return {mediaId:flowMediaId.parse(input.mediaId),promptDigest:sha(webResultPrompt.parse(input.expectedPrompt))};
+  }
   const controller = {
+    webInspectionEnabled: config.flowWebInspection===true,
+    async verifyWebResult(input) {
+      const {mediaId,promptDigest}=verifyWebRequest(input);
+      return useBrowser(b=>b.verifyWebResult(mediaId,promptDigest));
+    },
+    async downloadWebOriginal(input) {
+      const {mediaId,promptDigest}=verifyWebRequest(input);
+      return useBrowser(async b=>{
+        const dir=join(config.outputDir,'web-originals',mediaId);
+        await mkdir(dir,{recursive:true,mode:0o700});
+        if(await realpath(dir)!==dir) throw fault('OUTPUT_INVALID','Result directory cannot be a link.');
+        const result=await b.downloadWebOriginal(mediaId,promptDigest,dir);
+        const file=relative(config.outputDir,result.path);
+        if (!file.startsWith(join('web-originals',mediaId)+sep) || file.split(sep).length!==3 ||
+          isAbsolute(file) || !Number.isSafeInteger(result.bytes) || result.bytes<=0) {
+          throw fault('OUTPUT_INVALID','Unexpected result file.');
+        }
+        return {mediaId,file,bytes:result.bytes};
+      });
+    },
     async doctor() { return useBrowser(b=>b.inspect()); },
     async plan({requestId, spec:input}) {
       const key=sha(safeKey.parse(requestId));

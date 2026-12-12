@@ -301,8 +301,10 @@ export function createBrowserAdapter(config) {
     try {
       await page.goto(target, { waitUntil: 'domcontentloaded', timeout: Math.max(timeoutMs, 15000) });
       // The editor often hydrates after DOMContentLoaded; don't guess controls while it does.
-      if (page.url() === target && b.gallery) {
-        await page.waitForFunction(binding => !!document.querySelector(binding), b.gallery, {timeout: timeoutMs})
+      const readinessMarker = config.flowWebInspection
+        ? 'flow-project-page flow-prompt-box' : b.gallery;
+      if (page.url() === target && readinessMarker) {
+        await page.waitForFunction(binding => !!document.querySelector(binding), readinessMarker, {timeout: timeoutMs})
           .catch(() => {});
       }
     } catch { stop('NAVIGATION_FAILED'); }
@@ -433,6 +435,19 @@ export function createBrowserAdapter(config) {
       await handle.dispose().catch(() => {});
     }
   }
+  async function flowWebCall(fn) {
+    if (!config.flowWebInspection || config.liveUiEnabled) {
+      throw Object.assign(new Error('The current Flow web inspection profile is not enabled.'),{code:'NOT_SUPPORTED'});
+    }
+    try {
+      await start();
+      return await fn();
+    } catch (err) {
+      if (err instanceof BrowserIssue) throw err;
+      const code = ['UI_CHANGED','WRONG_PROJECT','LOW_CONFIDENCE','DOWNLOAD_FAILED','LOGIN_REQUIRED','CHALLENGE_REQUIRED','RATE_LIMITED','OUTPUT_INVALID','BAD_REQUEST','NOT_SUPPORTED'].includes(err?.code) ? err.code : 'UI_CHANGED';
+      throw Object.assign(new Error('The configured Flow web page could not be verified.'),{code});
+    }
+  }
   async function close() {
     prepared = undefined;
     const ctx = context;
@@ -450,10 +465,20 @@ export function createBrowserAdapter(config) {
   }
   return {
     async inspect() {
-      try { await start(); return await read('inspect'); }
+      try {
+        if (config.flowWebInspection) {
+          const settings = await flowWebCall(async()=>{
+            const { readFlowWebSettings } = await import('./flow-web-settings.mjs');
+            return readFlowWebSettings(page,target);
+          });
+          return {ready:false,pageReady:true,mode:'flow-web-inspection',generationEnabled:false,settings};
+        }
+        await start();
+        return await read('inspect');
+      }
       catch (err) {
         return { ready: false, kinds: [], capabilities: {}, issues: [
-          err instanceof BrowserIssue ? err.reason : 'UI_CHANGED',
+          err instanceof BrowserIssue ? err.reason : (err?.code ?? 'UI_CHANGED'),
         ] };
       }
     },
@@ -461,6 +486,16 @@ export function createBrowserAdapter(config) {
     click: protect(click, 'SUBMIT_UNKNOWN'),
     observe: protect(observe, 'UI_CHANGED'),
     download: protect(download, 'DOWNLOAD_FAILED'),
+    verifyWebResult: (mediaId,promptDigest) =>
+      flowWebCall(async()=>{
+        const { verifyFlowWebResult } = await import('./flow-web-result.mjs');
+        return verifyFlowWebResult(page,target,mediaId,promptDigest);
+      }),
+    downloadWebOriginal: (mediaId,promptDigest,outputDir) =>
+      flowWebCall(async()=>{
+        const { downloadFlowWebOriginal } = await import('./flow-web-result.mjs');
+        return downloadFlowWebOriginal(page,target,mediaId,promptDigest,outputDir);
+      }),
     close: protect(close, 'BROWSER_CLOSE_FAILED'),
   };
 }

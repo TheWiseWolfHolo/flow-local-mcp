@@ -1,0 +1,21 @@
+{
+  "targetUrl": "https://flow.google.com/project/replace-with-your-test-project-id",
+  "stateDir": "./.flow",
+  "inputDir": "./inputs",
+  "outputDir": "./outputs",
+  "chromeChannel": "chrome",
+  "allowedKinds": [
+    "image"
+  ],
+  "bindings": {},
+  "flowWebInspection": true,
+  "liveUiEnabled": false,
+  "browserIdleSeconds": 180,
+  "policy": {
+    "mode": "operator",
+    "perJobCredits": 0,
+    "rolling24hCredits": 0,
+    "rolling24hJobs": 5,
+    "approvalMinutes": 20
+  }
+}

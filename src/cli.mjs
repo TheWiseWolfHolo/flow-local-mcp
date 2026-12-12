@@ -8,7 +8,9 @@ import { serve } from './mcp.mjs';
 const usage=`flow-local [--config FILE] COMMAND
   mcp                               Start local MCP over stdio
   profile                           Print dedicated browser profile path
-  doctor                            Check configured bindings, no submit
+  doctor                            Check configured project and settings, no submit
+  verify-web-result MEDIA_ID SPEC   Verify an existing Flow image against SPEC.prompt
+  download-web-original MEDIA_ID SPEC  Verify and download the original 1K image only
   plan REQUEST_ID SPEC.json         Make an offline, idempotent job
   approve JOB_ID SPEC.json          Local owner approval, including listed uploads
   submit JOB_ID SPEC.json           Click at most once with the approved configuration
@@ -27,7 +29,7 @@ function specFile(file) {
 try {
   const {values,positionals}=parseArgs({allowPositionals:true,options:{config:{type:'string'},refresh:{type:'boolean'},'checked-flow':{type:'boolean'},help:{type:'boolean',short:'h'}}});
   const [cmd,a,b]=positionals;
-  const count={mcp:0,profile:0,doctor:0,plan:2,approve:2,submit:2,run:2,status:1,download:1,abandon:1};
+  const count={mcp:0,profile:0,doctor:0,'verify-web-result':2,'download-web-original':2,plan:2,approve:2,submit:2,run:2,status:1,download:1,abandon:1};
   const print=out=>process.stdout.write(JSON.stringify(out,null,2)+'\n');
   if(values.help||!cmd||cmd==='help') process.stdout.write(usage);
   else {
@@ -41,6 +43,8 @@ try {
     switch(cmd) {
       case 'mcp': await serve(c); break;
       case 'doctor': print(await c.doctor()); break;
+      case 'verify-web-result': print(await c.verifyWebResult({mediaId:a,expectedPrompt:specFile(b).prompt})); break;
+      case 'download-web-original': print(await c.downloadWebOriginal({mediaId:a,expectedPrompt:specFile(b).prompt})); break;
       case 'plan': print(await c.plan({requestId:a,spec:specFile(b)})); break;
       case 'approve':
         if(!process.stdin.isTTY) throw fault('FORBIDDEN','Approval must be run in a local interactive terminal.');
