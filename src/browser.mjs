@@ -277,14 +277,14 @@ export function createBrowserAdapter(config) {
   // The controller serializes operations and releases the dedicated profile when idle.
   async function start() {
     if (context && page && !page.isClosed()) return;
-    prepared = undefined;
-    if (context) await context.close().catch(() => {});
+    if (context) await close().catch(() => {});
     const { chromium } = await import('playwright');
     try {
       await mkdir(profileDir, { recursive: true, mode: 0o700 });
       if ((await lstat(profileDir)).isSymbolicLink()) stop('INVALID_PROFILE');
       context = await chromium.launchPersistentContext(profileDir, {
-        headless: fixture, chromiumSandbox: !fixture, acceptDownloads: true, timeout: Math.max(timeoutMs, 15000),
+        headless: fixture || config.browserHeadless === true,
+        chromiumSandbox: !fixture, acceptDownloads: true, timeout: Math.max(timeoutMs, 15000),
         ...(executablePath ? { executablePath } : { channel: chromeChannel ?? 'chromium' }),
       });
     } catch (err) {
@@ -292,13 +292,13 @@ export function createBrowserAdapter(config) {
       if (/ProcessSingleton|user data directory is already in use|SingletonLock/.test(err.message)) stop('PROFILE_BUSY');
       stop('BROWSER_UNAVAILABLE');
     }
-    context.setDefaultTimeout(timeoutMs);
-    if (fixture) {
-      await context.route('**/*', route =>
-        new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
-    }
-    page = context.pages().find(p => p.url() === 'about:blank') ?? await context.newPage();
     try {
+      context.setDefaultTimeout(timeoutMs);
+      if (fixture) {
+        await context.route('**/*', route =>
+          new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
+      }
+      page = context.pages().find(p => p.url() === 'about:blank') ?? await context.newPage();
       await page.goto(target, { waitUntil: 'domcontentloaded', timeout: Math.max(timeoutMs, 15000) });
       // The editor often hydrates after DOMContentLoaded; don't guess controls while it does.
       const readinessMarker = config.flowWebInspection
@@ -307,7 +307,12 @@ export function createBrowserAdapter(config) {
         await page.waitForFunction(binding => !!document.querySelector(binding), readinessMarker, {timeout: timeoutMs})
           .catch(() => {});
       }
-    } catch { stop('NAVIGATION_FAILED'); }
+    } catch {
+      // An aborted navigation can leave a live, blank page. Never treat it as
+      // a warm session, and never retry the user's operation automatically.
+      await close().catch(() => {});
+      stop('NAVIGATION_FAILED');
+    }
   }
   function args(phase, extra = {}) { return { ...common, ...extra, phase }; }
   async function read(phase, extra) {
@@ -447,7 +452,9 @@ export function createBrowserAdapter(config) {
     return flowWebCall(async()=>{
       const {readFlowWebBaseline}=await import('./flow-web-receipt.mjs');
       const {prepareFlowWebSubmit}=await import('./flow-web-submit.mjs');
-      const baseline=await readFlowWebBaseline(page,target);
+      // The gallery can still be rendering after the composer appears. Only
+      // wait on this initial read; the re-checks around dispatch stay strict.
+      const baseline=await readFlowWebBaseline(page,target,{waitMs:timeoutMs});
       const token=await prepareFlowWebSubmit(page,target,spec);
       checkSameWebBaseline(baseline,await readFlowWebBaseline(page,target));
       preparedWeb={page,baseline,spec,token};
@@ -513,23 +520,20 @@ export function createBrowserAdapter(config) {
     async inspect() {
       try {
         if (config.flowWebInspection) {
-          const settings = await flowWebCall(async()=>{
+          return await flowWebCall(async()=>{
             const { readFlowWebSettings } = await import('./flow-web-settings.mjs');
-            return readFlowWebSettings(page,target);
-          });
-          const generationEnabled=config.flowWebSubmit===true&&config.liveUiEnabled===true;
-          let ready=false, eligibleGallery=false;
-          if(generationEnabled) {
-            eligibleGallery=await flowWebCall(async()=>{
+            const settings = await readFlowWebSettings(page,target);
+            const generationEnabled=config.flowWebSubmit===true&&config.liveUiEnabled===true;
+            let ready=false, eligibleGallery=false;
+            if(generationEnabled) {
               const {readFlowWebBaseline}=await import('./flow-web-receipt.mjs');
-              await readFlowWebBaseline(page,target);
-              return true;
-            }).catch(()=>false);
-            ready=eligibleGallery&&settings.kind==='image'&&settings.model==='Nano Banana 3'&&
-              settings.resolution==='1K'&&settings.credits===0&&settings.outputCount===1;
-          }
-          return {ready,pageReady:true,mode:generationEnabled?'flow-web-zero':'flow-web-inspection',generationEnabled,settings,
-            ...(generationEnabled?{eligibleGallery}:{})};
+              eligibleGallery=await readFlowWebBaseline(page,target,{waitMs:timeoutMs}).then(()=>true,()=>false);
+              ready=eligibleGallery&&settings.kind==='image'&&settings.model==='Nano Banana 3'&&
+                settings.resolution==='1K'&&settings.aspectRatio==='16:9'&&settings.credits===0&&settings.outputCount===1;
+            }
+            return {ready,pageReady:true,mode:generationEnabled?'flow-web-zero':'flow-web-inspection',generationEnabled,settings,
+              ...(generationEnabled?{eligibleGallery}:{})};
+          });
         }
         await start();
         return await read('inspect');

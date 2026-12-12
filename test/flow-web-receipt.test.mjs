@@ -17,6 +17,13 @@ const other = 'cccccccc-3333-4333-8333-333333333333';
 const prompt = ' 🍊 我想要这张图\nOnly the original  ';
 const promptDigest = createHash('sha256').update(prompt).digest('hex');
 const blank = '<p>Start creating or drop media</p>';
+const emptyProject = '<div class="empty-project-message"><span class="empty-project-text">' +
+  'Start creating or drop media</span></div>';
+const collapsed = '<cdk-virtual-scroll-viewport class="tiles-container is-empty" ' +
+  'style="position:fixed;left:248px;top:76px;width:1000px;height:1px;scrollbar-width:none">' +
+  '<div class="cdk-virtual-scroll-content-wrapper" style="width:100%">' +
+  '<div class="virtual-scroll-container"><!-- CDK --></div><div class="tile-view-footer" style="height:572px"></div></div>' +
+  '<div class="cdk-virtual-scroll-spacer" style="height:1px"></div></cdk-virtual-scroll-viewport>';
 const card = content => '<flow-grid-tile-container role="group">' + content + '</flow-grid-tile-container>';
 const image = id => card('<flow-image-tile><img class="image" data-media-id="' + id + '"></flow-image-tile>');
 const pending = card('<flow-pending-tile><span class="prompt-text"></span></flow-pending-tile>');
@@ -80,6 +87,123 @@ async function fixture(t) {
   const rejected = () => assert.rejects(baseline(), { code: 'LOW_CONFIDENCE', message: 'LOW_CONFIDENCE' });
   return { page, render, baseline, observe, clicks, rejected };
 }
+
+test('opt-in cold baseline polling retries rendering alone; the default is still a single read', async () => {
+  const loading = { state: 'waiting' }, ready = { state: 'ready', ids: [old] };
+  const results = [];
+  const page = { url: () => target, evaluate: async () => results.shift() };
+  results.push(loading, ready);
+  await assert.rejects(readFlowWebBaseline(page, target), { code: 'LOW_CONFIDENCE' });
+  assert.deepEqual(results, [ready]);
+  results.unshift(loading);
+  assert.deepEqual(await readFlowWebBaseline(page, target, { waitMs: 1000 }), [old]);
+  for (const state of ['ambiguous', 'wrong', 'pending', 'unknown']) {
+    results.splice(0, results.length, { state }, ready);
+    await assert.rejects(readFlowWebBaseline(page, target, { waitMs: 1000 }),
+      { code: state === 'wrong' ? 'WRONG_PROJECT' : 'LOW_CONFIDENCE' });
+    assert.deepEqual(results, [ready]);
+  }
+  page.evaluate = async () => loading;
+  await assert.rejects(readFlowWebBaseline(page, target, { waitMs: 5 }), { code: 'LOW_CONFIDENCE' });
+});
+
+test('a measured one-pixel empty project is guarded again at dispatch, never inferred from spacer height', { skip }, async t => {
+  const { page, render, baseline, rejected, observe, clicks } = await fixture(t);
+  await render(collapsed + emptyProject);
+  assert.deepEqual(await page.evaluate(() => {
+    const view = document.querySelector('.tiles-container');
+    return [view.clientHeight, view.scrollHeight, view.clientWidth, view.scrollWidth];
+  }), [1, 572, 1000, 1000]);
+  assert.deepEqual(await baseline(), []);
+  assert.deepEqual(await observe(), { state: 'waiting', reason: 'NO_NEW_TILE' });
+  const guard = await page.evaluateHandle(bindFlowWebBaseline, { targetUrl: target, baseline: [] });
+  try {
+    assert.equal(await guard.evaluate(check => check()), true);
+    for (const mutation of ['not-empty', 'spacer', 'extra', 'hidden', 'row', 'geometry', 'position', 'shift',
+      'unknown', 'distant', 'duplicate', 'control', 'draft', 'declared', 'offset', 'orphan']) {
+      await render(collapsed + emptyProject);
+      await page.evaluate(mutation => {
+        const viewport = document.querySelector('.tiles-container');
+        const [wrapper, spacer] = viewport.children;
+        const [rows, footer] = wrapper.children;
+        const message = document.querySelector('.empty-project-message');
+        if (mutation === 'not-empty') viewport.classList.remove('is-empty');
+        if (mutation === 'spacer') spacer.style.height = '2px';
+        if (mutation === 'extra') wrapper.append(document.createElement('div'));
+        if (mutation === 'hidden') footer.innerHTML = '<span hidden>reserved</span>';
+        if (mutation === 'row') rows.style.height = '1px';
+        if (mutation === 'geometry') footer.style.width = '80%';
+        if (mutation === 'position') rows.style.position = 'absolute';
+        if (mutation === 'shift') wrapper.style.transform = 'translateY(20px)';
+        if (mutation === 'unknown') message.className = 'other';
+        if (mutation === 'distant') message.style.transform = 'translateY(900px)';
+        if (mutation === 'duplicate') message.after(message.cloneNode(true));
+        if (mutation === 'control') message.setAttribute('role', 'button');
+        if (mutation === 'draft') document.querySelector('flow-prompt-box').append(message);
+        if (mutation === 'declared') viewport.setAttribute('aria-rowcount', '1');
+        if (mutation === 'offset') viewport.scrollTop = 30;
+        if (mutation === 'orphan') rows.innerHTML = '<flow-pending-tile></flow-pending-tile>';
+      }, mutation);
+      assert.equal(await guard.evaluate(check => check()), false, mutation);
+      await rejected();
+    }
+  } finally { await guard.dispose(); }
+  assert.deepEqual(await clicks(), []);
+});
+
+test('the first matching pending tile may overlap an empty message, but is not yet a receipt', { skip }, async t => {
+  const { page, render, rejected, observe, clicks } = await fixture(t);
+  await render(collapsed);
+  assert.deepEqual(await observe(), { state: 'waiting', reason: 'RENDERING' });
+  await rejected();
+  await render(emptyProject + grid(pending));
+  await rejected();
+  const guard = await page.evaluateHandle(bindFlowWebBaseline, { targetUrl: target, baseline: [] });
+  try { assert.equal(await guard.evaluate(check => check()), false); } finally { await guard.dispose(); }
+  assert.deepEqual(await observe(), { state: 'waiting', reason: 'LAYOUT_SETTLING' });
+  assert.equal((await observe([old])).state, 'ambiguous');
+  assert.equal((await observe([], fresh)).state, 'ambiguous');
+  assert.deepEqual(await clicks(), []);
+  await page.evaluate(() => document.querySelector('.empty-project-message').remove());
+  assert.deepEqual(await observe(), { state: 'pending', accepted: true });
+  assert.deepEqual(await clicks(), []);
+  await render(grid(image(fresh)));
+  assert.deepEqual(await observe(), { state: 'completed', accepted: true, cardId: fresh });
+  assert.deepEqual(await clicks(), [fresh]); // Open only the new image to verify its original prompt.
+  for (const [marker, tiles, mode] of [
+    [emptyProject, pending, 'trim'], [emptyProject, pending, 'missing'],
+    [emptyProject, pending + pending], [emptyProject, pending + image(fresh)],
+    [emptyProject, image(fresh)], [blank, pending], [emptyProject + emptyProject, pending]
+  ]) {
+    await render(marker + grid(tiles), mode);
+    assert.equal((await observe()).state, 'ambiguous');
+    assert.deepEqual(await clicks(), []);
+  }
+});
+
+test('a first tile finishing during the pending digest still needs separate exact editor proof', { skip }, async t => {
+  const { page, render, observe, clicks } = await fixture(t);
+  for (const mode of ['match', 'not-this', 'competing']) {
+    await render(emptyProject + grid(pending + image(fresh) + (mode === 'competing' ? image(other) : '')), mode);
+    await page.evaluate(() => {
+      const row = document.querySelector('.tile-row');
+      const images = [...row.children].slice(1);
+      for (const tile of images) tile.remove();
+      const digest = crypto.subtle.digest.bind(crypto.subtle);
+      crypto.subtle.digest = (...args) => {
+        crypto.subtle.digest = digest;
+        document.querySelector('.empty-project-message').remove();
+        row.replaceChildren(...images);
+        return digest(...args);
+      };
+    });
+    const result = await observe();
+    if (mode === 'match') assert.deepEqual(result, { state: 'completed', accepted: true, cardId: fresh });
+    if (mode === 'not-this') assert.deepEqual(result, { state: 'ambiguous', reason: 'DETAIL_UNVERIFIED' });
+    if (mode === 'competing') assert.equal(result.state, 'ambiguous');
+    assert.deepEqual(await clicks(), mode === 'competing' ? [] : [fresh]);
+  }
+});
 
 test('only a verified project empty state permits an empty baseline; a draft is not a gallery', { skip }, async t => {
   const { page, render, baseline, rejected, observe, clicks } = await fixture(t);

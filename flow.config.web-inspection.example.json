@@ -4,6 +4,7 @@
   "inputDir": "./inputs",
   "outputDir": "./outputs",
   "chromeChannel": "chrome",
+  "browserHeadless": false,
   "allowedKinds": [
     "image"
   ],

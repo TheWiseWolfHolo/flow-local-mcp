@@ -2,7 +2,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { chromium } from 'playwright';
+import { createBrowserAdapter } from '../src/browser.mjs';
 import { readFlowWebSettings } from '../src/flow-web-settings.mjs';
 
 const base='https://flow.google.com/project/11112222-3333-4444-aaaa-555566667777';
@@ -63,4 +67,69 @@ test('refuses wrong account-page context, Agent mode or stale quote/summary befo
       await page.close();
     }
   });
+});
+
+test('one renderer read rejects hidden or ambiguous controls and never reuses a price', {skip}, async t => {
+  await withPages(t, async pageFor => {
+    const page = await pageFor({already:true});
+    assert.equal((await readFlowWebSettings(page,base)).credits, 0);
+    await page.evaluate(() => { document.querySelector('#menu a').innerText = '17 AI credits'; });
+    assert.equal((await readFlowWebSettings(page,base)).credits, 17);
+    for (const [selector, hide] of [
+      ['#menu a', true], ['#menu a', false],
+      ['#menu .toggle-text', true], ['#menu .toggle-text', false],
+      ['[aria-label="Select model family"]', true], ['[aria-label="Select model family"]', false],
+      ['#menu [role=radio]', false], ['flow-prompt-box-settings', false],
+    ]) {
+      await page.evaluate(({selector,hide}) => {
+        const node = document.querySelector(selector);
+        if (hide) node.style.visibility = 'hidden';
+        else node.after(node.cloneNode(true));
+      }, {selector,hide});
+      await assert.rejects(readFlowWebSettings(page,base), {code:'UI_CHANGED'});
+      assert.deepEqual(await page.evaluate(()=>[invokes,toggles]), [0,0]);
+      await page.reload();
+    }
+  });
+});
+
+test('doctor lets a delayed gallery settle once, rechecks warm settings and rejects an unsupported aspect', {skip}, async t => {
+  const profileDir = await mkdtemp(join(tmpdir(),'flow-settings-'));
+  const browser = await chromium.launch({executablePath,headless:true});
+  t.after(async () => {
+    await browser.close();
+    await rm(profileDir, {recursive:true,force:true});
+  });
+  const context = await browser.newContext({serviceWorkers:'block'});
+  const body = fixture().replace('<main>', '<flow-project-page aria-busy="true"><main>')
+    .replace('</main>', '</main><div>Start creating or drop media</div></flow-project-page>') +
+    `<script>
+       document.querySelector('.settings-trigger-button').addEventListener('click', () => {
+         if (toggles === 2) setTimeout(() => document.querySelector('flow-project-page').removeAttribute('aria-busy'), 250);
+       });
+     </script>`;
+  let visits = 0;
+  await context.route('**/*', route => {
+    if (route.request().url() !== base) return route.abort();
+    visits++;
+    return route.fulfill({contentType:'text/html',body});
+  });
+  const launch = t.mock.method(chromium, 'launchPersistentContext', async () => context);
+  const adapter = createBrowserAdapter({profileDir,targetUrl:base,browserHeadless:true,
+    flowWebInspection:true,flowWebSubmit:true,liveUiEnabled:true,timeoutMs:2000});
+  const first = await adapter.inspect();
+  assert.equal(first.ready,true,JSON.stringify(first));
+  const [page] = context.pages();
+  await page.evaluate(() => {
+    document.querySelector('.settings-trigger-button').click(); // Leave settings open.
+    document.querySelector('[aria-label^="Aspect ratio:"]').setAttribute('aria-label','Aspect ratio: 1:1');
+  });
+  const second = await adapter.inspect();
+  assert.equal(second.eligibleGallery,true);
+  assert.equal(second.settings.aspectRatio,'1:1');
+  assert.equal(second.ready,false);
+  assert.equal(launch.mock.callCount(),1);
+  assert.equal(visits,1);
+  assert.deepEqual(await page.evaluate(()=>[invokes,toggles]),[0,3]);
+  await adapter.close();
 });

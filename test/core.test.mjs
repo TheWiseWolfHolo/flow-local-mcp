@@ -78,6 +78,14 @@ test('target must name a project, not a lookalike origin, landing page, or URL w
     assert.throws(() => flowProject(bad), expectCode('CONFIG'));
 });
 
+test('headless browser mode is opt-in and accepts only booleans', async t => {
+  const defaultFixture = await fixture(t);
+  const optedIn = await fixture(t, { browserHeadless: true });
+  assert.equal(defaultFixture.config.browserHeadless, false);
+  assert.equal(optedIn.config.browserHeadless, true);
+  await assert.rejects(fixture(t, { browserHeadless: 'true' }), expectCode('CONFIG'));
+});
+
 test('input, ledger, and output roots cannot alias or contain one another', async t => {
   const { root } = await fixture(t);
   for (const outputDir of ['inputs', 'state/nested', '.']) {
@@ -345,6 +353,25 @@ test('only a new, stable, completed result is downloadable; ambiguity cannot cle
   assert.equal(result.file,join(jobId,'verified.png'));
   assert.equal(result.bytes,png.length);
   assert.deepEqual(await readFile(join(config.outputDir,result.file)),png);
+});
+
+test('non-observable status and premature downloads do not claim or wait on a browser profile', async t => {
+  const { c, create, plan, calls, ui } = await fixture(t, trusted);
+  const active = await plan();
+  const unsubmitted = await plan('not-yet-submitted');
+  const viewer = create();
+  assert.equal((await viewer.status(unsubmitted, refresh)).state, 'planned');
+  assert.equal(calls.opens, 0);
+  await c.submit({ jobId: active });
+  assert.equal((await viewer.status(unsubmitted, refresh)).state, 'planned');
+  await assert.rejects(viewer.download(unsubmitted), expectCode('LOW_CONFIDENCE'));
+  await assert.rejects(viewer.status(active, refresh), expectCode('BUSY'));
+  ui.observe = async () => ({ state: 'completed', cardId: 'only-new-output' });
+  await c.status(active, refresh);
+  assert.equal((await viewer.status(active, refresh)).cardId, 'only-new-output');
+  await assert.rejects(viewer.download(active), expectCode('BUSY'));
+  assert.equal(calls.opens, 1);
+  assert.equal(calls.observes, 1);
 });
 
 test('controllers sharing state lock out competing browser owners until explicit release or idle timeout', async t => {

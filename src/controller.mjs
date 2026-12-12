@@ -9,6 +9,7 @@ import { describeFlowNextAction } from './flow-next-action.mjs';
 
 const flowWebRoute='flow-web-zero';
 const protectedStates="'submitting','submitted','unknown','ambiguous','pending','running'";
+const observeStates = new Set(['submitting','submitted','unknown','pending','running']);
 const busyStatuses = "'preparing','submitting','submitted','unknown','pending','running','ambiguous'";
 const canonical = value => value === undefined ? undefined : value && typeof value==='object' ?
   (Array.isArray(value)?value.map(canonical):Object.fromEntries(Object.keys(value).sort().filter(k=>value[k]!==undefined).map(k=>[k,canonical(value[k])]))) : value;
@@ -97,6 +98,12 @@ export function createController(config, createAdapter, {receiptWaitMs=25000,rec
   function row(id) {
     const r=store.get(jobIdSchema.parse(id));
     if (!r || r.project_hash!==project) throw fault('NOT_FOUND','No matching local job in this project.');
+    return r;
+  }
+  const canObserve = r => r.attempt && r.baseline && observeStates.has(r.state);
+  function completedRow(id) {
+    const r = row(id);
+    if(r.state!=='completed'||!cardSafe(r.card_id)) throw fault('LOW_CONFIDENCE','No verified completed result card for this job.');
     return r;
   }
   async function readSpec(input,staging) {
@@ -301,13 +308,15 @@ export function createController(config, createAdapter, {receiptWaitMs=25000,rec
         }
       });
     },
-    status(id,{refresh=false}={}) {
-      if(!refresh) return Promise.resolve(publicJob(row(id)));
+    async status(id,{refresh=false}={}) {
+      const current=row(id);
+      // Even --refresh is a local read when there is no eligible remote job.
+      // Do not claim the profile or extend its idle lifetime in that case.
+      if(!refresh || !canObserve(current)) return publicJob(current);
       return useBrowser(async b=>{
         const r=row(id);
-        if(!r.attempt || r.state==='ambiguous' || !busyStatuses.includes("'"+r.state+"'")) return publicJob(r);
+        if(!canObserve(r)) return publicJob(r);
         if(r.state==='submitting' && pidAlive(r.owner_pid)) throw fault('BUSY','The local submission is still in progress.');
-        if(!r.baseline) return publicJob(r);
         const baseline=JSON.parse(r.baseline);
         if(r.route===flowWebRoute){
           const result=await b.observeWeb(baseline,{promptDigest:r.prompt_hash,cardId:r.card_id??undefined});
@@ -328,9 +337,9 @@ export function createController(config, createAdapter, {receiptWaitMs=25000,rec
       });
     },
     async download(id) {
+      completedRow(id);
       return useBrowser(async b=>{
-        const r=row(id);
-        if(r.state!=='completed'||!cardSafe(r.card_id)) throw fault('LOW_CONFIDENCE','No verified completed result card for this job.');
+        const r=completedRow(id);
         if(typeof (r.route===flowWebRoute?b.downloadWebOriginal:b.download)!=='function')
           throw fault('NOT_SUPPORTED','No download control for this profile.');
         const {dir,dirRoot}=await checkedOutputDirectory(r.id);

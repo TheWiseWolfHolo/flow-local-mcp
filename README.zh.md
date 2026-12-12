@@ -34,7 +34,7 @@ $chrome = Join-Path $env:ProgramFiles 'Google\Chrome\Application\chrome.exe'
 
 看到 `pageReady: true` 和 `settings` 就表示已读到页面。此时 `ready: false` 是正常的，它表示**尚未启用生成**。`settings.credits` 是当前页面的报价，不是账户余额。
 
-**以后每次都要自己开浏览器吗？** 不用。一个常驻 MCP 进程按需启动一个可见的 Chrome 窗口，通过 Playwright 复用页面，默认空闲 180 秒后关闭。登录状态保存在专用配置里，过期时再手动登录即可。平时不需要模型看截图、接管桌面或逐步点击。单独运行 CLI 时，每条命令是独立进程，退出时会释放浏览器。
+**以后每次都要自己开浏览器吗？** 不用。一个常驻 MCP 进程按需启动并复用专用 Chrome，默认空闲 180 秒后关闭。首次登录要开窗口；登录后若想不弹窗，在本地配置里加 `"browserHeadless": true`，重启 MCP 并运行 `flow_doctor` 验证。无头仍会运行 Chrome，但不会接管日常浏览器。遇到登录或验证时，先释放专用会话，再由本人开窗口处理；不会自动弹窗或重试提交。连续操作尽量用同一个 MCP 进程，而不是每一步都另开 CLI 进程。
 
 ## 接入编码助手
 
@@ -78,7 +78,7 @@ args = ["C:/tools/flow-local-mcp/src/cli.mjs", "--config", "C:/tools/flow-local-
 
 两个 `flow_web_*` 工具使用 `mediaId` 和 `expectedPrompt`。前者是网格中对应图片的 `data-media-id`，**不是**详情页地址末尾的编辑器 ID；后者是完整原文，不是网格短标题。若拿不到可靠的媒体 ID，请在网页手动核对，不要猜。
 
-CLI 从 JSON 文件的 `prompt` 字段读取原文。核验通过后，下载命令会再次检查详情页，只选 `1K Original size (1K)`，保存到 `outputs/web-originals/`，不触发放大或新生成。
+要保存原图时直接调用下载工具即可，不必先单独核验。CLI 从 JSON 文件的 `prompt` 字段读取原文。下载命令会核验详情页，只选 `1K Original size (1K)`，保存到 `outputs/web-originals/`，不触发放大或新生成。
 
 ## 提交一张图
 

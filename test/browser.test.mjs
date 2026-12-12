@@ -81,7 +81,10 @@ async function setup(t, id) {
   const events = [];
   const server = createServer((req, res) => {
     events.push(req.url);
-    if (req.url === '/download') {
+    if (req.url === '/project/navigation' && events.filter(path => path === req.url).length === 1) {
+      // A no-content document fails initial navigation without redirecting or loading a UI.
+      res.writeHead(204); res.end();
+    } else if (req.url === '/download') {
       res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-disposition':'attachment; filename=untrusted.exe' });
       res.end(png);
     } else if (req.url === '/clicked') {
@@ -116,6 +119,36 @@ test('adapter restricts destinations and separates the fixture transport', () =>
     assert.doesNotThrow(() => createBrowserAdapter({targetUrl, profileDir}));
     assert.throws(() => createBrowserAdapter({targetUrl, profileDir, testMode:true}));
   }
+});
+
+test('launch is lazy, headless is opt-in and a launch failure never changes modes', async t => {
+  const profileDir = await mkdtemp(join(tmpdir(), 'flow-launch-'));
+  t.after(() => rm(profileDir, { recursive: true, force: true }));
+  const launches = [];
+  t.mock.method(chromium, 'launchPersistentContext', async (dir, {headless, chromiumSandbox}) => {
+    launches.push({dir, headless, chromiumSandbox});
+    throw new Error('synthetic launch failure');
+  });
+  const targetUrl = 'https://flow.google.com/project/fixture';
+  for (const browserHeadless of [undefined, false, true]) {
+    const before = launches.length;
+    const adapter = createBrowserAdapter({profileDir, targetUrl, browserHeadless});
+    assert.equal(launches.length, before);
+    assert.deepEqual((await adapter.inspect()).issues, ['BROWSER_UNAVAILABLE']);
+    assert.deepEqual(launches.slice(before), [{dir:profileDir, headless:browserHeadless === true, chromiumSandbox:true}]);
+    await adapter.close();
+  }
+});
+
+test('real browser: failed navigation is not reused; only the next explicit call restarts', {skip}, async t => {
+  const { adapter, events } = await setup(t, 'navigation');
+  const visits = () => events.filter(p => p === '/project/navigation').length;
+  assert.deepEqual((await adapter.inspect()).issues, ['NAVIGATION_FAILED']);
+  assert.equal(visits(), 1);
+  assert.equal((await adapter.inspect()).ready, true);
+  assert.equal((await adapter.inspect()).ready, true);
+  assert.equal(visits(), 2);
+  assert.equal(events.includes('/clicked'), false);
 });
 
 test('real browser: read-only inspection, single click, prompt correlation, download and warm reuse', {skip}, async t => {

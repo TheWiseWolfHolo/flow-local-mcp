@@ -1,4 +1,5 @@
 // Observe public, rendered Flow UI only. A pending card is not a media ID or proof of a debit.
+import { setTimeout as sleep } from 'node:timers/promises';
 import { verifyFlowWebResult } from './flow-web-result.mjs';
 
 const uuid = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
@@ -9,7 +10,7 @@ const validIds = ids => Array.isArray(ids) && ids.length <= 128 &&
 // Serialized as a single renderer function. The click guard and both kinds of
 // snapshot must agree on exactly which gallery is safe to use. No raw DOM,
 // prompt, title or thumbnail URL leaves the renderer.
-export function bindFlowWebBaseline({ targetUrl, baseline, snapshot = false, promptDigest }) {
+export function bindFlowWebBaseline({ targetUrl, baseline, snapshot = false, promptDigest, firstTile = false }) {
   const all = (selector, root = document) => [...root.querySelectorAll(selector)];
   const visible = el => el.isConnected && el.getClientRects().length > 0 &&
     !el.closest('[hidden],[inert],[aria-hidden=true]') &&
@@ -42,6 +43,37 @@ export function bindFlowWebBaseline({ targetUrl, baseline, snapshot = false, pro
           !el.closest(controls + ',' + card) && fits(el, screen())) count++;
     }
     return count;
+  }
+
+  function projectMarker(root, viewport) {
+    const marks = all('div.empty-project-message > span.empty-project-text', root);
+    const mark = marks[0];
+    return marks.length === 1 && all('.empty-project-message', root).length === 1 &&
+      !viewport.contains(mark) && !mark.closest(controls + ',' + card) &&
+      mark.textContent.trim() === emptyText && fits(mark, screen());
+  }
+
+  // An empty Flow project can reserve space for the composer under a one-pixel
+  // CDK viewport. The spacer is not evidence of a row only in this exact DOM.
+  function collapsedEmpty(viewport, box) {
+    const inert = el => [...el.childNodes].every(n =>
+      n.nodeType === 8 || (n.nodeType === 3 && !n.data.trim()));
+    const [wrapper, spacer] = viewport.children;
+    if (viewport.children.length !== 2 || !wrapper.matches('div.cdk-virtual-scroll-content-wrapper') ||
+        !spacer.matches('div.cdk-virtual-scroll-spacer') || !inert(spacer) ||
+        getComputedStyle(wrapper).position !== 'absolute' || getComputedStyle(spacer).position !== 'static' ||
+        spacer.offsetHeight !== 1 || viewport.innerText.trim()) return false;
+    const [rows, footer] = wrapper.children;
+    if (wrapper.children.length !== 2 || !rows.matches('div.virtual-scroll-container') ||
+        !footer.matches('div.tile-view-footer') || !inert(rows) || !inert(footer) ||
+        getComputedStyle(rows).position !== 'static' || getComputedStyle(footer).position !== 'static') return false;
+    const w = wrapper.getBoundingClientRect(), s = spacer.getBoundingClientRect();
+    const r = rows.getBoundingClientRect(), f = footer.getBoundingClientRect();
+    const near = (a, b) => Math.abs(a - b) <= 1;
+    return box.height === 1 && s.height === 1 && r.height === 0 && f.height > 1 &&
+      [w, s, r, f].every(rect => near(rect.top, box.top) && near(rect.left, box.left) && near(rect.right, box.right)) &&
+      near(f.bottom, w.bottom) &&
+      near(w.height, viewport.scrollHeight) && near(f.height, viewport.scrollHeight);
   }
 
   // On Flow the CDK spacer measures the *media rows*, but the absolute content
@@ -99,7 +131,7 @@ export function bindFlowWebBaseline({ targetUrl, baseline, snapshot = false, pro
       if (/^flow-.*-tile$/.test(el.localName) &&
           (!el.matches('flow-pending-tile,flow-image-tile') || !el.closest(card))) return problem('UNSUPPORTED_TILE');
     }
-    let settling = false;
+    let settling = false, collapsed = false;
     if (viewport) {
       const box = viewport.getBoundingClientRect();
       const spacers = all('.cdk-virtual-scroll-spacer', viewport);
@@ -107,13 +139,15 @@ export function bindFlowWebBaseline({ targetUrl, baseline, snapshot = false, pro
       const rows = all('.tile-row', viewport);
       // CDK renders only a window of long galleries. Never scroll, infer a
       // missing prefix from an offset or accept just the currently visible row.
+      collapsed = !cards.length && viewport.clientHeight === 1 && viewport.classList.contains('is-empty');
       if (!fits(viewport, screen()) || !viewport.clientHeight || !viewport.clientWidth ||
+          (collapsed && !collapsedEmpty(viewport, box)) ||
           viewport.scrollTop || viewport.scrollLeft ||
           viewport.scrollWidth > viewport.clientWidth + 1 ||
           spacers.length > 1 || wrappers.length > 1 ||
           (viewport.hasAttribute('aria-rowcount') && Number(viewport.getAttribute('aria-rowcount')) !== rows.length) ||
           spacers.some(s => s.offsetHeight > viewport.clientHeight + 1 || s.offsetWidth > viewport.clientWidth + 1 ||
-            (!cards.length && s.offsetHeight > 0)) ||
+            (!cards.length && s.offsetHeight > 0 && !collapsed)) ||
           wrappers.some(w => {
             const transform = getComputedStyle(w).transform;
             return (transform !== 'none' && !new DOMMatrixReadOnly(transform).isIdentity) ||
@@ -124,7 +158,7 @@ export function bindFlowWebBaseline({ targetUrl, baseline, snapshot = false, pro
           all('[data-media-id],img,video,canvas', viewport).some(el => !el.closest(card))) return bounds;
       // Keep dispatch strict. Only the observer may continue examining a
       // single animating pending tile, to distinguish a wait from a conflict.
-      const measured = viewport.scrollHeight <= viewport.clientHeight + 1 ||
+      const measured = collapsed || viewport.scrollHeight <= viewport.clientHeight + 1 ||
         footerOnlyOverflow(viewport, cards, box);
       const clipped = cards.filter(el => !fits(el, box));
       if (measured === null || clipped.some(el => !el.querySelector('flow-pending-tile'))) return bounds;
@@ -134,13 +168,21 @@ export function bindFlowWebBaseline({ targetUrl, baseline, snapshot = false, pro
     const markers = emptyMarker(root);
     if (!cards.length) {
       if (!markers) return loading;
+      if (collapsed && !projectMarker(root, viewport)) return bounds;
       if (root.querySelector('cdk-virtual-scroll-viewport:not(.tiles-container)') ||
           (viewport && !['', emptyText].includes(viewport.innerText.trim()))) return uncertain;
       const composers = all('flow-prompt-box', root);
       return markers === 1 && composers.length === 1 && visible(composers[0])
         ? { state: 'ready', ids: [] } : uncertain;
     }
-    if (markers) return uncertain;
+    if (markers) {
+      // The first pending tile can mount before the empty message disappears.
+      // Keep all identity and geometry checks. No baseline, click authorization
+      // or receipt can be obtained from this overlapping state.
+      if (!snapshot || !promptDigest || !firstTile || markers !== 1 || !projectMarker(root, viewport) ||
+          cards.length !== 1 || !cards[0].querySelector('flow-pending-tile')) return uncertain;
+      settling = true;
+    }
     const ids = [], seen = new Set();
     let pending;
     for (const [index, tile] of cards.entries()) {
@@ -196,6 +238,10 @@ export function bindFlowWebBaseline({ targetUrl, baseline, snapshot = false, pro
     if (!hashes.includes(promptDigest)) return problem('PENDING_ECHO_MISMATCH');
     const current = read();
     if (current.state === 'wrong' || current.state === 'ambiguous') return current;
+    // The first tile can finish during the digest. Route that fresh snapshot
+    // through normal editor verification, never accept it from the old echo.
+    if (firstTile && !result.ids.length && current.state === 'ready' && current.ids.length === 1)
+      return current;
     if (current.state !== 'pending' || result.node !== current.node)
       return result.settling || current.settling ? bounds : loading;
     if (result.ids.length !== current.ids.length || result.ids.some(id => !current.ids.includes(id)))
@@ -207,14 +253,23 @@ export function bindFlowWebBaseline({ targetUrl, baseline, snapshot = false, pro
   return observe();
 }
 
-async function snapshot(page, targetUrl, promptDigest) {
+async function snapshot(page, targetUrl, promptDigest, firstTile = false) {
   if (page.url() !== targetUrl) return { state: 'wrong' };
-  const result = await page.evaluate(bindFlowWebBaseline, { targetUrl, snapshot: true, promptDigest });
+  const result = await page.evaluate(bindFlowWebBaseline, { targetUrl, snapshot: true, promptDigest, firstTile });
   return page.url() === targetUrl ? result : { state: 'wrong' };
 }
 
-export async function readFlowWebBaseline(page, targetUrl) {
-  const result = await snapshot(page, targetUrl).catch(() => null);
+export async function readFlowWebBaseline(page, targetUrl, { waitMs = 0 } = {}) {
+  // Only opt-in cold reads may wait for rendering. Never retry a conflict or
+  // an observation failure, and keep the default dispatch checks single-shot.
+  const deadline = performance.now() + (Number.isSafeInteger(waitMs) ? Math.min(waitMs, 30000) : 0);
+  let result;
+  do {
+    result = await snapshot(page, targetUrl).catch(() => null);
+    const remaining = deadline - performance.now();
+    if (result?.state !== 'waiting' || remaining <= 0) break;
+    await sleep(Math.min(100, remaining));
+  } while (performance.now() < deadline);
   if (result?.state === 'ready' && validIds(result.ids)) return result.ids;
   const code = result?.state === 'wrong' ? 'WRONG_PROJECT' : 'LOW_CONFIDENCE';
   throw Object.assign(new Error(code), { code });
@@ -230,7 +285,7 @@ export async function observeFlowWebJob(page, targetUrl, baseline, { promptDiges
       (cardId != null && !validIds([...baseline, cardId]))) return ambiguous('INVALID_EVIDENCE');
   let phase = 'OBSERVE_FAILED';
   try {
-    const result = await snapshot(page, targetUrl, promptDigest);
+    const result = await snapshot(page, targetUrl, promptDigest, !baseline.length && cardId == null);
     if (result.state === 'wrong') return ambiguous('WRONG_PROJECT');
     if (result.state === 'waiting') return waiting('RENDERING');
     if (result.state === 'ambiguous')

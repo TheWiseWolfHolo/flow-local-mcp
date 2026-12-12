@@ -17,6 +17,7 @@ const configSchema = z.object({
   targetUrl: z.url(),
   bindings: z.record(z.string(),z.unknown()),
   chromeChannel: z.enum(['chrome','msedge','chromium']).default('chrome'),
+  browserHeadless: z.boolean().default(false),
   stateDir: z.string().min(1).optional(),
   inputDir: z.string().min(1).default('./inputs'),
   outputDir: z.string().min(1).default('./outputs'),

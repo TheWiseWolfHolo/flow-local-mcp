@@ -8,7 +8,7 @@ The [starter configuration](flow.config.web-inspection.example.json) **cannot su
 
 ## How it runs
 
-- **One sign-in, reusable session.** Sign in yourself in a dedicated Chrome profile. Playwright opens a visible window on demand, reuses it in the same MCP process and closes it after 180 idle seconds by default. You don't need to keep Chrome running or give the agent control of your desktop.
+- **One sign-in, reusable session.** Sign in yourself in a dedicated Chrome profile. Playwright starts it on demand, reuses it in the same MCP process and closes it after 180 idle seconds by default. The Chrome window is visible unless you opt in to headless mode. You don't need to keep Chrome running or give the agent control of your desktop.
 - **One request, one local job.** A stable `requestId` maps to a SQLite job. If a click may have reached Flow, the tool won't click again to resolve an uncertain result.
 - **No extra model call.** The server reads the web controls directly. It doesn't ask for API keys, export cookies or fall back to a paid API. Google still processes your submissions, and your MCP client may retain tool inputs.
 
@@ -48,6 +48,8 @@ For clients using `mcpServers`, replace both example paths with absolute paths t
 
 Try asking: **“Check Flow's current model, size, output count and credit quote. Don't generate anything.”**
 
+After signing in, set `"browserHeadless": true` in your local configuration if you prefer no visible window. It still uses Chrome and the same dedicated profile. Restart the MCP and run `flow_doctor` to verify access. If Google asks for sign-in or verification, release the session and reopen the dedicated profile manually; the MCP does not switch to a visible window or retry a submission on its own. For a series of operations, keep one stdio MCP process open instead of invoking one CLI process per command.
+
 ## MCP tools
 
 | Task | Tool | CLI |
@@ -61,7 +63,7 @@ Try asking: **“Check Flow's current model, size, output count and credit quote
 | Save a completed job's verified output | `flow_download` | `download JOB_ID` |
 | Close the dedicated browser, keeping the profile | `flow_release_browser` | Automatic on CLI exit |
 
-The two `flow_web_*` tools require `flowWebInspection`. They take `mediaId` and `expectedPrompt`. Use the image's media UUID, **not** the editor URL's final ID. The CLI reads the expected prompt from the JSON file's `prompt` field.
+The two `flow_web_*` tools require `flowWebInspection`. They take `mediaId` and `expectedPrompt`. Use the image's media UUID, **not** the editor URL's final ID. To save an original, call the download tool directly: it checks the exact prompt as part of the download, so a separate verification call is unnecessary. The CLI reads the expected prompt from the JSON file's `prompt` field.
 
 ## Optional: submit one image
 

@@ -21,7 +21,7 @@ export function makeServer(controller) {
   if (controller.webInspectionEnabled) {
     const webResultArgs={mediaId:flowMediaId,expectedPrompt:webResultPrompt};
     register('flow_web_verify_result','Verify one explicitly identified image in the configured Flow project against its exact expected prompt. Does not generate, upload, or return private prompt history.',webResultArgs,{...read,openWorldHint:true},args=>controller.verifyWebResult(args));
-    register('flow_web_download_original','Verify one explicitly identified image and download its 1K original, never upscale, through its Flow detail page into the local output directory. Does not submit a generation.',webResultArgs,{readOnlyHint:false,destructiveHint:false,idempotentHint:false,openWorldHint:true},args=>controller.downloadWebOriginal(args));
+    register('flow_web_download_original','Verify one explicitly identified image and download its 1K original through its Flow detail page into the local output directory. A separate flow_web_verify_result call is not needed before this tool. Does not upscale or submit a generation.',webResultArgs,{readOnlyHint:false,destructiveHint:false,idempotentHint:false,openWorldHint:true},args=>controller.downloadWebOriginal(args));
   }
   register('flow_release_browser','Close this MCP server’s dedicated browser session, preserving local profiles and jobs. Does not close the user’s normal Chrome profile. Refuses during a recent uncertain live submission’s bounded hold.',{},localWrite,async()=>{await controller.releaseBrowser();return {released:true};});
   return server;
