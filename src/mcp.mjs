@@ -8,7 +8,7 @@ const localWrite={readOnlyHint:false,destructiveHint:false,idempotentHint:true,o
 const externalWrite={readOnlyHint:false,destructiveHint:true,idempotentHint:true,openWorldHint:true};
 export function makeServer(controller) {
   const server=new McpServer({name:'flow-local',version:'0.1.0'},{instructions:
-    'Use flow_plan first. It is offline and does not upload. Unless operator already configured trusted-client mode, the operator must approve the identical spec from their local CLI. Do not approve on their behalf. Use flow_submit once with the returned jobId. An ambiguous or unknown outcome may still use credits: refresh or ask the operator to inspect Flow, never generate again to resolve it. Do not pass secrets in prompts; only approved reference images are sent to Google. Model and capability availability are account dependent.'});
+    'Use flow_plan first. It is offline and does not upload. Unless operator already configured trusted-client mode, the operator must approve the identical spec from their local CLI. Do not approve on their behalf. Use flow_submit once with the returned jobId. Read nextAction and submission. UI has not necessarily confirmed a click, and the quoted credits are not measured billing. For ambiguous or unknown outcomes refresh the same job or ask the operator to inspect Flow; never generate again to resolve it. Do not pass secrets in prompts; only approved reference images are sent to Google. Model and capability availability are account dependent.'});
   const register=(name,description,inputSchema,annotations,fn)=>server.registerTool(name,{description,inputSchema,annotations},async(args)=>{
     try {const value=await fn(args);return {content:[{type:'text',text:JSON.stringify(value)}],structuredContent:value};}
     catch(e) {const error=safeError(e);return {isError:true,content:[{type:'text',text:JSON.stringify(error)}],structuredContent:{error}};}
@@ -23,7 +23,7 @@ export function makeServer(controller) {
     register('flow_web_verify_result','Verify one explicitly identified image in the configured Flow project against its exact expected prompt. Does not generate, upload, or return private prompt history.',webResultArgs,{...read,openWorldHint:true},args=>controller.verifyWebResult(args));
     register('flow_web_download_original','Verify one explicitly identified image and download its 1K original, never upscale, through its Flow detail page into the local output directory. Does not submit a generation.',webResultArgs,{readOnlyHint:false,destructiveHint:false,idempotentHint:false,openWorldHint:true},args=>controller.downloadWebOriginal(args));
   }
-  register('flow_release_browser','Close this MCP server’s dedicated browser session, preserving local profiles and jobs. Does not close the user’s normal Chrome profile.',{},localWrite,async()=>{await controller.releaseBrowser();return {released:true};});
+  register('flow_release_browser','Close this MCP server’s dedicated browser session, preserving local profiles and jobs. Does not close the user’s normal Chrome profile. Refuses during a recent uncertain live submission’s bounded hold.',{},localWrite,async()=>{await controller.releaseBrowser();return {released:true};});
   return server;
 }
 export async function serve(controller) {

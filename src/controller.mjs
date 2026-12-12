@@ -1,10 +1,14 @@
 import { randomUUID } from 'node:crypto';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { mkdtemp,rm,mkdir,realpath } from 'node:fs/promises';
 import { join,relative,isAbsolute,sep } from 'node:path';
 import { jobSpec,safeKey,jobIdSchema,flowMediaId,webResultPrompt,fault,safeError } from './config.mjs';
 import { refsFor,sha } from './assets.mjs';
 import { openStore,reserve,pidAlive } from './store.mjs';
+import { describeFlowNextAction } from './flow-next-action.mjs';
 
+const flowWebRoute='flow-web-zero';
+const protectedStates="'submitting','submitted','unknown','ambiguous','pending','running'";
 const busyStatuses = "'preparing','submitting','submitted','unknown','pending','running','ambiguous'";
 const canonical = value => value === undefined ? undefined : value && typeof value==='object' ?
   (Array.isArray(value)?value.map(canonical):Object.fromEntries(Object.keys(value).sort().filter(k=>value[k]!==undefined).map(k=>[k,canonical(value[k])]))) : value;
@@ -15,17 +19,22 @@ function effectivePrompt(spec) {
   return 'Create a monochrome relative depth-map preview from the single reference image. Preserve its crop, viewpoint, geometry, silhouettes and relative occlusions. Use dark gray for nearer visible surfaces and increasingly light gray for farther ones; use tones only for depth, not texture, shadow, or material color. Do not add labels or objects. This is a visual estimate, not a measurement. User preference: '+spec.prompt;
 }
 function publicJob(r) {
-  return {jobId:r.id,state:r.state,kind:r.kind,model:r.model,references:r.ref_count,
+  const result={jobId:r.id,state:r.state,kind:r.kind,model:r.model,references:r.ref_count,
     maxCredits:r.max_credits, uiQuote:r.quoted, approvalAt:r.approved, createdAt:r.created,
+    ...(r.route===flowWebRoute?{route:r.route,receiptAt:r.receipt_at}:{}),
     ...(r.kind==='depth'?{method:'prompt_estimate'}:{}),...(r.note?{note:r.note}:{}),...(r.card_id?{cardId:r.card_id}:{})};
+  return {...result,...describeFlowNextAction(result)};
 }
 
-export function createController(config, createAdapter) {
+export function createController(config, createAdapter, {receiptWaitMs=25000,receiptPollMs=650,browserGraceMs=60000}={}) {
   if (typeof createAdapter!=='function') throw new TypeError('Adapter required');
+  if (![receiptWaitMs,receiptPollMs,browserGraceMs].every(v=>Number.isSafeInteger(v)&&v>0) || browserGraceMs<receiptWaitMs)
+    throw new TypeError('Invalid monitor timings');
   const store=openStore(config.stateDir), owner=randomUUID();
   // project is keyed by canonical project ID so an old origin alias cannot reset limits.
   const project=sha(new URL(config.targetUrl).pathname.replace(/\/$/,'').split('/').at(-1));
-  const contract=digest({url:config.targetUrl, bindings:config.bindings});
+  const route=config.flowWebSubmit===true?flowWebRoute:'generic';
+  const contract=digest({url:config.targetUrl,bindings:config.bindings,...(route===flowWebRoute?{route}:{})});
   let browser, timer, owns=false, tail=Promise.resolve(), closed=false;
   const remembered = new Map();
   function seq(fn) {
@@ -44,7 +53,27 @@ export function createController(config, createAdapter) {
     browser ??= createAdapter(config);
     return browser;
   }
+  function holdRemaining() {
+    if(!owns) return 0;
+    const newest=store.one(`SELECT max(attempt) last FROM jobs
+      WHERE project_hash=? AND route=? AND state IN (`+protectedStates+`)`,project,flowWebRoute);
+    return Math.max(0,(newest?.last??0)+browserGraceMs-store.now());
+  }
+  function scheduleRelease(delay) {
+    clearTimeout(timer);
+    timer=setTimeout(()=>{void seq(async()=>{
+      const hold=holdRemaining();
+      if(hold>0) {scheduleRelease(hold); return;}
+      await release();
+    }).catch(()=>{});},delay);
+    timer.unref();
+  }
   async function release() {
+    const hold=holdRemaining();
+    if(hold>0) {
+      scheduleRelease(hold);
+      throw fault('BUSY','A Flow image may still be starting. Refresh that same job or let the brief browser hold expire.');
+    }
     clearTimeout(timer);
     timer=undefined;
     if (!owns) return;
@@ -60,10 +89,7 @@ export function createController(config, createAdapter) {
       clearTimeout(timer);
       try { return await operation(take()); }
       finally {
-        if (owns) {
-          timer=setTimeout(()=>{void seq(release).catch(()=>{});}, config.browserIdleSeconds*1000);
-          timer.unref();
-        }
+        if (owns) scheduleRelease(Math.max(config.browserIdleSeconds*1000,holdRemaining()));
       }
     });
   }
@@ -74,11 +100,49 @@ export function createController(config, createAdapter) {
   }
   async function readSpec(input,staging) {
     const spec=jobSpec.parse(input);
+    if(route===flowWebRoute){
+      spec.resolution ??= '1K';
+      if(spec.kind!=='image'||spec.model!=='Nano Banana 3'||spec.resolution!=='1K'||
+         (spec.aspectRatio!=null&&spec.aspectRatio!=='16:9')||spec.references.length||spec.maxCredits!==0) {
+        throw fault('NOT_SUPPORTED','Current Flow web submission supports one text-only Nano Banana 3 image, 1K, 16:9, at a zero-credit cap.');
+      }
+    }
     if(!config.allowedKinds.includes(spec.kind)) throw fault('NOT_SUPPORTED','This workflow was not enabled in local configuration.');
     if(spec.maxCredits>config.policy.perJobCredits) throw fault('BUDGET_LIMIT','Job maximum exceeds the configured per-job ceiling.');
     const assets=await refsFor(config.inputDir,spec.references,staging);
     const specHash=digest({contract,...spec,prompt:effectivePrompt(spec),references:assets.map(({name,hash,bytes})=>({name,hash,bytes}))});
     return {spec,assets,specHash};
+  }
+  // An app pending card is an observable receipt, not billing or proof the task has finished.
+  // Keep a bounded grace even after it appears; never infer acceptance from the click alone.
+  function applyWebObservation(r,baseline,result) {
+    if(!result||result.state==='waiting') return false;
+    const id=r.id;
+    if(result.state==='pending'&&result.accepted===true&&!result.cardId&&!r.card_id){
+      const changed=store.update("UPDATE jobs SET state='pending', receipt_at=coalesce(receipt_at,?), owner_pid=NULL,note=NULL WHERE id=? AND state NOT IN ('abandoned','ambiguous')",store.now(),id);
+      return changed.changes>0;
+    }
+    if(result.state==='completed'&&result.accepted===true&&flowMediaId.safeParse(result.cardId).success&&
+        !baseline.includes(result.cardId)&&(!r.card_id||r.card_id===result.cardId)) {
+      const changed=store.update("UPDATE jobs SET state='completed',card_id=?,receipt_at=coalesce(receipt_at,?),owner_pid=NULL,note=NULL WHERE id=? AND state NOT IN ('abandoned','ambiguous')",result.cardId,store.now(),id);
+      return changed.changes>0;
+    }
+    store.update("UPDATE jobs SET state='ambiguous',owner_pid=NULL,note='RESULT_AMBIGUOUS' WHERE id=? AND state<>'abandoned'",id);
+    return true;
+  }
+  async function awaitWebReceipt(b,id,baseline) {
+    const deadline=store.now()+receiptWaitMs;
+    do {
+      const r=row(id);
+      if(r.state==='abandoned') return publicJob(r);
+      const result=await b.observeWeb(baseline,{promptDigest:r.prompt_hash,cardId:r.card_id??undefined});
+      if(applyWebObservation(r,baseline,result)) return publicJob(row(id));
+      const remaining=deadline-store.now();
+      if(remaining<=0) break;
+      await sleep(Math.min(receiptPollMs,remaining));
+    } while(store.now()<deadline);
+    store.update("UPDATE jobs SET state='unknown',owner_pid=NULL,note='RECEIPT_UNCONFIRMED' WHERE id=? AND state='submitted'",id);
+    return publicJob(row(id));
   }
   function verifyWebRequest(input) {
     if (!config.flowWebInspection) throw fault('NOT_SUPPORTED','The current Flow web inspection profile is not enabled.');
@@ -116,8 +180,8 @@ export function createController(config, createAdapter) {
           return {...publicJob(r),reused:true};
         }
         const id=randomUUID().replaceAll('-','');
-        store.update('INSERT INTO jobs (id,request_key,spec_hash,prompt_hash,project_hash,kind,model,ref_count,max_credits,state,created) VALUES (?,?,?,?,?,?,?,?,?,?,?)',
-          id,key,specHash,sha(effectivePrompt(spec)),project,spec.kind,spec.model,spec.references.length,spec.maxCredits,'planned',store.now());
+        store.update('INSERT INTO jobs (id,request_key,spec_hash,prompt_hash,project_hash,kind,model,ref_count,max_credits,state,created,route) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
+          id,key,specHash,sha(effectivePrompt(spec)),project,spec.kind,spec.model,spec.references.length,spec.maxCredits,'planned',store.now(),route);
         return {...publicJob(row(id)),approval:config.policy.mode,uploadsReferences:spec.references.length>0};
       });
       const now=store.now();
@@ -147,6 +211,7 @@ export function createController(config, createAdapter) {
       const memory=remembered.get(id);
       const effective=input??(memory&&memory.expires>=store.now()?memory.spec:undefined);
       if(config.liveUiEnabled!==true) throw fault('FORBIDDEN','Live UI submission is disabled by local configuration.');
+      if(current.route!==route) throw fault('CONFLICT','The submission route changed after planning. Reconcile the original job before making a new request.');
       if(!effective) throw fault('BAD_REQUEST','Supply the original spec again; the in-memory copy is not available.');
       return useBrowser(async b=>{
         // Repeating an already attempted ID does not read/stage references again.
@@ -179,7 +244,8 @@ export function createController(config, createAdapter) {
             assets=staged.assets.map(x=>x.staged);
           }
           const allowedCredits=Math.min(spec.maxCredits,config.policy.perJobCredits,config.policy.rolling24hCredits-daily.used);
-          const ui=await b.prepare({...spec,kind:spec.kind==='depth'?'edit':spec.kind,prompt:effectivePrompt(spec),maxCredits:allowedCredits,references:assets});
+          const specForUi={...spec,kind:spec.kind==='depth'?'edit':spec.kind,prompt:effectivePrompt(spec),maxCredits:allowedCredits,references:assets};
+          const ui=await (route===flowWebRoute?b.prepareWeb(specForUi):b.prepare(specForUi));
           if (!Number.isSafeInteger(ui?.credits)||ui.credits<0||ui.credits>allowedCredits ||
               !Array.isArray(ui.baseline)||ui.baseline.length>5000||ui.baseline.some(x=>!cardSafe(x))||new Set(ui.baseline).size!==ui.baseline.length) {
             throw fault('CREDIT_LIMIT','Cannot verify both a usable result baseline and an in-budget total UI quote.');
@@ -193,14 +259,19 @@ export function createController(config, createAdapter) {
           });
           phase='dispatch';
           remembered.delete(id);
-          await b.click();
+          if(route===flowWebRoute) await b.clickWeb(); else await b.click();
           // A successful DOM click does not prove Google accepted anything.
           store.update("UPDATE jobs SET state='submitted', owner_pid=NULL WHERE id=?",id);
+          if(route===flowWebRoute) return await awaitWebReceipt(b,id,ui.baseline);
           return publicJob(row(id));
         } catch(e) {
           const summary=safeError(e);
           if(phase==='dispatch') {
-            store.update("UPDATE jobs SET state='unknown', owner_pid=NULL, note=? WHERE id=?",summary.code,id);
+            if(route===flowWebRoute && e?.definitelyNotDispatched===true && row(id).state==='submitting') {
+              store.update("UPDATE jobs SET state='blocked', owner_pid=NULL, attempt=NULL, quoted=NULL, baseline=NULL, note=? WHERE id=? AND state='submitting'",summary.code,id);
+              return publicJob(row(id));
+            }
+            store.update("UPDATE jobs SET state='unknown', owner_pid=NULL, note=? WHERE id=? AND state IN ('submitting','submitted')",summary.code,id);
             return publicJob(row(id));
           }
           store.update("UPDATE jobs SET state='blocked', owner_pid=NULL, note=? WHERE id=?",summary.code,id);
@@ -218,6 +289,12 @@ export function createController(config, createAdapter) {
         if(r.state==='submitting' && pidAlive(r.owner_pid)) throw fault('BUSY','The local submission is still in progress.');
         if(!r.baseline) return publicJob(r);
         const baseline=JSON.parse(r.baseline);
+        if(r.route===flowWebRoute){
+          const result=await b.observeWeb(baseline,{promptDigest:r.prompt_hash,cardId:r.card_id??undefined});
+          if(!applyWebObservation(r,baseline,result) && r.state==='submitting')
+            store.update("UPDATE jobs SET state='unknown',owner_pid=NULL,note='PROCESS_INTERRUPTED' WHERE id=? AND state='submitting'",id);
+          return publicJob(row(id));
+        }
         const result=await b.observe(baseline,{promptDigest:r.prompt_hash,cardId:r.card_id??undefined});
         const hasCard=cardSafe(result?.cardId) && !baseline.includes(result.cardId) && (!r.card_id || r.card_id===result.cardId);
         if(result?.state==='ambiguous' || (result?.cardId && !hasCard)) {
@@ -234,10 +311,12 @@ export function createController(config, createAdapter) {
       return useBrowser(async b=>{
         const r=row(id);
         if(r.state!=='completed'||!cardSafe(r.card_id)) throw fault('LOW_CONFIDENCE','No verified completed result card for this job.');
-        if(typeof b.download!=='function') throw fault('NOT_SUPPORTED','No download control for this profile.');
+        if(typeof (r.route===flowWebRoute?b.downloadWebOriginal:b.download)!=='function')
+          throw fault('NOT_SUPPORTED','No download control for this profile.');
         const dir=join(config.outputDir,r.id);await mkdir(dir,{recursive:true,mode:0o700});
         if(await realpath(dir)!==dir) throw fault('OUTPUT_INVALID','Result directory cannot be a link.');
-        const out=await b.download(r.card_id,{outputDir:dir,promptDigest:r.prompt_hash,kind:r.kind});
+        const out=r.route===flowWebRoute?await b.downloadWebOriginal(r.card_id,r.prompt_hash,dir)
+          :await b.download(r.card_id,{outputDir:dir,promptDigest:r.prompt_hash,kind:r.kind});
         const name=relative(config.outputDir,out.path);
         if(!name.startsWith(r.id+sep) || isAbsolute(name) || name.split(sep).length!==2) throw fault('OUTPUT_INVALID','Unexpected output path.');
         return {jobId:id,file:name,bytes:out.bytes};
@@ -254,7 +333,17 @@ export function createController(config, createAdapter) {
       });
     },
     releaseBrowser(){ return seq(release); },
-    close(){ return seq(async()=>{if (!closed) { closed=true; remembered.clear(); try {await release();} finally {store.close();} }}); }
+    close(){ return seq(async()=>{
+      if(closed) return;
+      closed=true;
+      remembered.clear();
+      try {
+        clearTimeout(timer);
+        // Graceful exits honour the same bounded protection as explicit and idle release.
+        for(let hold=holdRemaining();hold>0;hold=holdRemaining()) await sleep(hold);
+        await release();
+      } finally {store.close();}
+    }); }
   };
   return controller;
 }

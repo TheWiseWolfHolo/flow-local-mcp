@@ -23,6 +23,7 @@ const configSchema = z.object({
   allowedKinds: z.array(z.enum(kinds)).min(1).max(kinds.length).default(['image']),
   liveUiEnabled: z.boolean().default(false),
   flowWebInspection: z.boolean().default(false),
+  flowWebSubmit: z.boolean().default(false),
   browserIdleSeconds: z.number().int().min(10).max(1800).default(180),
   timeoutMs: z.number().int().min(1000).max(30000).default(6000),
   policy: billing.default(() => billing.parse({}))
@@ -74,8 +75,14 @@ export function loadConfig(path = process.env.FLOW_CONFIG || './flow.config.json
   const c = configSchema.safeParse(input);
   if (!c.success) throw fault('CONFIG','Invalid configuration fields: '+c.error.issues.map(i=>i.path.join('.')||'root').join(', '));
   const v = c.data, base = dirname(file);
-  if (v.flowWebInspection && (v.liveUiEnabled || new URL(v.targetUrl).hostname !== 'flow.google.com')) {
-    throw fault('CONFIG','The current Flow web profile verifies settings and existing assets only; use flow.google.com and leave liveUiEnabled false.');
+  if (v.flowWebInspection && (new URL(v.targetUrl).hostname !== 'flow.google.com' || (v.liveUiEnabled && !v.flowWebSubmit))) {
+    throw fault('CONFIG','The Flow web profile requires flow.google.com. Auto-submit has its own explicit flowWebSubmit opt-in.');
+  }
+  if (v.flowWebSubmit && (!v.flowWebInspection || !v.liveUiEnabled ||
+      !/^https:\/\/flow\.google\.com\/project\/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\/?$/i.test(v.targetUrl) ||
+      v.allowedKinds.length!==1 || v.allowedKinds[0]!=='image' ||
+      v.policy.perJobCredits!==0 || v.policy.rolling24hCredits!==0)) {
+    throw fault('CONFIG','Flow web submission requires both live opt-ins, one dedicated project UUID, image only, and both credit caps at zero.');
   }
   const stateDir = resolve(base,v.stateDir ?? join(homedir(),'.flow-local-mcp'));
   const inputDir = resolve(base,v.inputDir), outputDir = resolve(base,v.outputDir);

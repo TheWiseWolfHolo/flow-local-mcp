@@ -435,8 +435,50 @@ export function createBrowserAdapter(config) {
       await handle.dispose().catch(() => {});
     }
   }
+  let preparedWeb;
+  function checkSameWebBaseline(a,b) {
+    if(!Array.isArray(b)||a.length!==b.length) stop('FLOW_GALLERY_CHANGED');
+    const expected=a.slice().sort(), actual=b.slice().sort();
+    if(expected.some((id,i)=>id!==actual[i])) stop('FLOW_GALLERY_CHANGED');
+  }
+  async function prepareWeb(spec) {
+    preparedWeb=undefined;
+    if(!config.flowWebSubmit || !config.liveUiEnabled) throw Object.assign(new Error('Flow web submission is not enabled.'),{code:'FORBIDDEN'});
+    return flowWebCall(async()=>{
+      const {readFlowWebBaseline}=await import('./flow-web-receipt.mjs');
+      const {prepareFlowWebSubmit}=await import('./flow-web-submit.mjs');
+      const baseline=await readFlowWebBaseline(page,target);
+      const token=await prepareFlowWebSubmit(page,target,spec);
+      checkSameWebBaseline(baseline,await readFlowWebBaseline(page,target));
+      preparedWeb={page,baseline,spec,token};
+      return {credits:token.credits,baseline};
+    });
+  }
+  async function clickWeb() {
+    const prepared=preparedWeb; preparedWeb=undefined;
+    if(!config.flowWebSubmit || !config.liveUiEnabled || !prepared || page!==prepared.page || page.isClosed())
+      stop('SUBMIT_UNKNOWN');
+    return flowWebCall(async()=>{
+      if(page!==prepared.page) stop('SUBMIT_UNKNOWN');
+      const {readFlowWebBaseline,bindFlowWebBaseline}=await import('./flow-web-receipt.mjs');
+      const {dispatchFlowWebSubmit}=await import('./flow-web-submit.mjs');
+      let guard;
+      try {
+        try {
+          checkSameWebBaseline(prepared.baseline,await readFlowWebBaseline(page,target));
+          guard=await page.evaluateHandle(bindFlowWebBaseline,{targetUrl:target,baseline:prepared.baseline});
+          if(!await guard.evaluate(fn=>typeof fn==='function'&&fn()===true)) stop('FLOW_GALLERY_CHANGED');
+        } catch(err) {
+          err.definitelyNotDispatched=true;
+          throw err;
+        }
+        const result=await dispatchFlowWebSubmit(page,target,prepared.spec,prepared.token,{validateBaseline:guard});
+        if(result?.clicked!==true) stop('SUBMIT_UNKNOWN');
+      }finally{await guard?.dispose().catch(()=>{});}
+    });
+  }
   async function flowWebCall(fn) {
-    if (!config.flowWebInspection || config.liveUiEnabled) {
+    if (!config.flowWebInspection || (config.liveUiEnabled && !config.flowWebSubmit)) {
       throw Object.assign(new Error('The current Flow web inspection profile is not enabled.'),{code:'NOT_SUPPORTED'});
     }
     try {
@@ -444,12 +486,16 @@ export function createBrowserAdapter(config) {
       return await fn();
     } catch (err) {
       if (err instanceof BrowserIssue) throw err;
-      const code = ['UI_CHANGED','WRONG_PROJECT','LOW_CONFIDENCE','DOWNLOAD_FAILED','LOGIN_REQUIRED','CHALLENGE_REQUIRED','RATE_LIMITED','OUTPUT_INVALID','BAD_REQUEST','NOT_SUPPORTED'].includes(err?.code) ? err.code : 'UI_CHANGED';
-      throw Object.assign(new Error('The configured Flow web page could not be verified.'),{code});
+      const code = ['UI_CHANGED','WRONG_PROJECT','LOW_CONFIDENCE','DOWNLOAD_FAILED','LOGIN_REQUIRED','CHALLENGE_REQUIRED','RATE_LIMITED','OUTPUT_INVALID','BAD_REQUEST','NOT_SUPPORTED','CREDIT_LIMIT','BUDGET_LIMIT','FORBIDDEN','SUBMIT_UNKNOWN','BUSY'].includes(err?.code) ? err.code : 'UI_CHANGED';
+      const message = code==='CREDIT_LIMIT' || code==='BUDGET_LIMIT'
+        ? 'The Flow page did not show the required zero-credit price.'
+        : 'The configured Flow web page could not be verified.';
+      throw Object.assign(new Error(message),{code,...(err?.definitelyNotDispatched===true?{definitelyNotDispatched:true}:{})});
     }
   }
   async function close() {
     prepared = undefined;
+    preparedWeb = undefined;
     const ctx = context;
     context = page = undefined;
     if (ctx) await ctx.close();
@@ -471,7 +517,19 @@ export function createBrowserAdapter(config) {
             const { readFlowWebSettings } = await import('./flow-web-settings.mjs');
             return readFlowWebSettings(page,target);
           });
-          return {ready:false,pageReady:true,mode:'flow-web-inspection',generationEnabled:false,settings};
+          const generationEnabled=config.flowWebSubmit===true&&config.liveUiEnabled===true;
+          let ready=false, eligibleGallery=false;
+          if(generationEnabled) {
+            eligibleGallery=await flowWebCall(async()=>{
+              const {readFlowWebBaseline}=await import('./flow-web-receipt.mjs');
+              await readFlowWebBaseline(page,target);
+              return true;
+            }).catch(()=>false);
+            ready=eligibleGallery&&settings.kind==='image'&&settings.model==='Nano Banana 3'&&
+              settings.resolution==='1K'&&settings.credits===0&&settings.outputCount===1;
+          }
+          return {ready,pageReady:true,mode:generationEnabled?'flow-web-zero':'flow-web-inspection',generationEnabled,settings,
+            ...(generationEnabled?{eligibleGallery}:{})};
         }
         await start();
         return await read('inspect');
@@ -482,6 +540,12 @@ export function createBrowserAdapter(config) {
         ] };
       }
     },
+    prepareWeb,
+    clickWeb,
+    observeWeb: (baseline,options)=>flowWebCall(async()=>{
+      const {observeFlowWebJob}=await import('./flow-web-receipt.mjs');
+      return observeFlowWebJob(page,target,baseline,options);
+    }),
     prepare: protect(prepare, 'UI_CHANGED'),
     click: protect(click, 'SUBMIT_UNKNOWN'),
     observe: protect(observe, 'UI_CHANGED'),

@@ -14,7 +14,13 @@
 - `flow_web_verify_result`：在这个项目中，用明确媒体 ID 和原始提示词做精确核验，不把详情页历史回传给 Agent。
 - `flow_web_download_original`：重新核验同一媒体与提示词，选择原生 1K 下载到 `outputs/web-originals/`；不升频，不新生成。
 
-对应 CLI 是 `doctor`、`verify-web-result MEDIA_ID SPEC.json` 和 `download-web-original MEDIA_ID SPEC.json`。媒体验证仅接受 UUID；不是详情路由末尾的编辑器 ID。结果缺失、提示词不匹配、页面跳转到别的项目、原图菜单歧义均拒绝，不猜测。自动提交没有在这个网页校准模式开启。
+对应 CLI 是 `doctor`、`verify-web-result MEDIA_ID SPEC.json` 和 `download-web-original MEDIA_ID SPEC.json`。媒体验证仅接受 UUID；不是详情路由末尾的编辑器 ID。结果缺失、提示词不匹配、页面跳转到别的项目、原图菜单歧义均拒绝，不猜测。这份示例仍默认只读，不会打开自动生成。
+
+### 受控文生图提交（预览，默认关闭）
+
+真人网页适配只允许一个专用项目原生 UUID、标准编辑器、Nano Banana 3、1K、16:9、x1、无引用文件。若你明确希望从 MCP 提交，在同一份本地配置中启用 `flowWebInspection`、`flowWebSubmit`、`liveUiEnabled`，保持 `allowedKinds: ["image"]`，两项积分上限都是 0，按自己的需要配置次数上限。示例不自动启用，也不替你改网页系统设置。图像模式、分辨率、输出份数由当前页面真实选项复核，匹配不上请在专用项目中一次设好。
+
+`flow_plan → flow_submit → flow_status(refresh=true) → flow_download`。仍使用同一个 job ID、同一规范和有界报价，不自动重发。计划默认采用 1K，前端生成按钮只在页面报价两次均为 0、模式/提示词/现有结果都一致时点击一次。Operator 模式仍由本人在本地 CLI 明确批准；长期零积分工作流可自行配置受信任的客户端和单独次数上限，不需要每个对话反复授权浏览器。挂起卡片只是网页回执，不是实扣凭据。无回执返回 unknown，之后只能查询原任务或人工确认。保护期间（无明确完成至多保留约 60 秒）不会因为空闲或 MCP 释放命令关掉浏览器；强制退出程序或断电不在保证范围内。
 
 ### 之后是否每张都要开浏览器
 

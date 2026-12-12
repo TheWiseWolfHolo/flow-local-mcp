@@ -9,6 +9,7 @@
   ],
   "bindings": {},
   "flowWebInspection": true,
+  "flowWebSubmit": false,
   "liveUiEnabled": false,
   "browserIdleSeconds": 180,
   "policy": {
